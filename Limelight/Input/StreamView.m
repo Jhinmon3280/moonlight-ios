@@ -16,6 +16,7 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#import "../Stream/ReprojectionBridge.h"
 
 @implementation StreamView {
     OnScreenControls* onScreenControls;
@@ -242,6 +243,14 @@
     // further to make them relative to the actual video portion.
     float x = point.x - self.bounds.origin.x;
     float y = point.y - self.bounds.origin.y;
+    
+    // Undo the reprojection zoom (scaled about the center) so a touch maps to
+    // the part of the picture that is actually under the finger
+    double rpScale = RpBridgeDisplayScale();
+    if (rpScale > 1.0) {
+        x = self.bounds.size.width / 2 + (x - self.bounds.size.width / 2) / rpScale;
+        y = self.bounds.size.height / 2 + (y - self.bounds.size.height / 2) / rpScale;
+    }
     
     // For some reason, we don't seem to always get to the bounds of the window
     // so we'll subtract 1 pixel if we're to the left/below of the origin and

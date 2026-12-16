@@ -40,6 +40,12 @@ static RpConfig s_rpConfig;
 static RpHistory s_rpHistory;
 static RpMenu s_rpMenu;
 static NSString* s_rpProfile = @"default";
+static double s_rpDisplayScale = 1.0;   // main thread only
+
+double RpBridgeDisplayScale(void)
+{
+    return s_rpDisplayScale;
+}
 
 static NSString* RpDefaultsKey(NSString* profile)
 {
@@ -139,12 +145,15 @@ int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightSti
     
     // Reprojection: timing of the frame currently on screen + overlay
     BOOL _rpHaveFrame;
+    RpClockSync _rpClock;
+    CADisplayLink* _rpDisplayLink;   // shifts the image at full screen refresh
     uint64_t _rpFrameRecvUs;
     double _rpFrameHostMs;
     UIView* _rpOverlay;
     UILabel* _rpLabel;
     NSString* _rpLabelText;
     CFTimeInterval _rpLastDebugUpdate;
+    CFTimeInterval _rpHintUntil;
 }
 
 - (void)reinitializeDisplayLayer
@@ -230,6 +239,20 @@ int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightSti
         self->_displayLink = [self createDisplayLink];
         self->_displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
         [self->_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        
+        // Reprojection: if the screen refreshes faster than the stream (e.g. 60 fps on a
+        // 120 Hz ProMotion display), update the shift on every refresh. Between video
+        // frames the shift keeps growing with the frame's age, which fills in motion.
+        NSInteger maxFps = 60;
+        UIScreen* screen = self->_view.window.windowScene.screen;
+        if (screen != nil) {
+            maxFps = screen.maximumFramesPerSecond;
+        }
+        if (maxFps > self->frameRate) {
+            self->_rpDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(reprojectionLinkCallback:)];
+            self->_rpDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake((float)maxFps, (float)maxFps, (float)maxFps);
+            [self->_rpDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        }
     });
 }
 
@@ -266,6 +289,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 }
 
 #pragma mark - Reprojection
+
+- (void)reprojectionLinkCallback:(CADisplayLink *)link
+{
+    [self updateReprojection:link];
+}
 
 - (void)updateReprojection:(CADisplayLink *)link
 {
@@ -318,6 +346,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         RpSaveProfile(&saveCfg, profile);
     }
     
+    // Only run the full-rate link while it has something to do. The stream-rate
+    // link keeps running and unpauses it when reprojection is turned back on.
+    BOOL fastLinkWanted = cfg.enabled && !menuActive;
+    if (_rpDisplayLink != nil && _rpDisplayLink.paused == fastLinkWanted) {
+        _rpDisplayLink.paused = !fastLinkWanted;
+    }
+    
     // Apply the shift to the video layer (no implicit animation)
     CGAffineTransform xform = CGAffineTransformIdentity;
     RpTransform t = { 0.0, 0.0, 1.0 };
@@ -326,6 +361,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         t = rp_compute_transform(&cfg, yawDeg, pitchDeg, size.width, size.height);
         xform = CGAffineTransformMake(t.scale, 0, 0, t.scale, t.dx, t.dy);
     }
+    s_rpDisplayScale = xform.a;
     if (!CGAffineTransformEqualToTransform(displayLayer.affineTransform, xform)) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -333,10 +369,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         [CATransaction commit];
     }
     
-    // Overlay: menu always refreshes, debug stats ~10 times a second
+    // Overlay: menu always refreshes, debug stats ~10 times a second, and a
+    // short hint at the start of each stream so the controls are discoverable
+    if (_rpHintUntil == 0 && _rpHaveFrame) {
+        _rpHintUntil = link.timestamp + 4.0;
+    }
     NSString* text = nil;
     if (menuActive) {
         text = [NSString stringWithUTF8String:menuText];
+    }
+    else if (!cfg.showDebug && link.timestamp < _rpHintUntil) {
+        text = [NSString stringWithFormat:@"Reprojection %@ [%@]  -  L3+R3 for settings",
+                cfg.enabled ? @"ON" : @"OFF", profile];
     }
     else if (cfg.showDebug) {
         if (link.timestamp - _rpLastDebugUpdate < 0.1 && _rpLabelText != nil) {
@@ -413,10 +457,12 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     // always called on a background queue, so the main thread is never waiting on us.
     if ([NSThread isMainThread]) {
         [_displayLink invalidate];
+        [_rpDisplayLink invalidate];
     }
     else {
         dispatch_sync(dispatch_get_main_queue(), ^{
             [self->_displayLink invalidate];
+            [self->_rpDisplayLink invalidate];
         });
     }
 }
@@ -875,7 +921,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     // Remember when this frame arrived so reprojection knows how stale it is
     self->_rpHaveFrame = YES;
-    self->_rpFrameRecvUs = du->receiveTimeUs;
+    rp_clock_update(&self->_rpClock, du->receiveTimeUs, du->presentationTimeUs);
+    self->_rpFrameRecvUs = rp_clock_ontime_recv(&self->_rpClock, du->receiveTimeUs, du->presentationTimeUs);
     if (du->frameHostProcessingLatency != 0) {
         // Zero means "not provided" or a repeated frame: keep the last value
         self->_rpFrameHostMs = du->frameHostProcessingLatency / 10.0;

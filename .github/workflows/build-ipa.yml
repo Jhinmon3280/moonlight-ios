@@ -26,6 +26,11 @@ jobs:
             -o rp_test Reprojection/tests/test_reprojection.c -lm
           ./rp_test
 
+      - name: Latency simulation (fails if lag hiding regresses)
+        run: |
+          gcc -std=gnu99 -O2 -Wall -Wextra -Werror -o rp_sim Reprojection/tests/sim_latency.c -lm
+          ./rp_sim
+
   ipa:
     name: Build unsigned IPA
     needs: core-tests

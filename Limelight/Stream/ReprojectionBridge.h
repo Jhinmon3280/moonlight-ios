@@ -19,3 +19,7 @@ void RpBridgeLoadProfile(NSString* appName);
 // host. Returns RP_ACT_SEND, RP_ACT_SEND_NEUTRAL or RP_ACT_SKIP.
 // Thread-safe.
 int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightStickY);
+
+// Current zoom applied to the video by reprojection (1.0 = none). Main thread.
+// Touch/mouse code uses it so absolute positions still match what's on screen.
+double RpBridgeDisplayScale(void);

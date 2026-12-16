@@ -307,6 +307,58 @@ static void test_format(void)
     CHECK(one[0] == 0);
 }
 
+static void test_clock_sync(void)
+{
+    RpClockSync cs;
+    rp_clock_reset(&cs);
+    const uint64_t off = 5000000;        // host clock is behind by 5s... any offset works
+    const uint64_t transit = 12000;      // 12 ms no-jitter transit
+
+    // Not valid yet -> returns the real arrival time
+    CHECK(rp_clock_ontime_recv(&cs, 777, 1) == 777);
+
+    // Steady frames at 60 fps
+    uint64_t t = 10000000;
+    for (int i = 0; i < 30; i++, t += 16667) {
+        uint64_t pts = t - off;
+        rp_clock_update(&cs, t + transit, pts);
+        CHECK(rp_clock_ontime_recv(&cs, t + transit, pts) == t + transit);
+    }
+    // A frame delayed 25 ms by jitter is aged as if it arrived on time
+    uint64_t pts = t - off;
+    rp_clock_update(&cs, t + transit + 25000, pts);
+    CHECK(rp_clock_ontime_recv(&cs, t + transit + 25000, pts) == t + transit);
+    t += 16667;
+
+    // An earlier-than-ever frame lowers the minimum immediately
+    pts = t - off;
+    rp_clock_update(&cs, t + transit - 2000, pts);
+    CHECK(rp_clock_ontime_recv(&cs, t + transit - 2000, pts) == t + transit - 2000);
+    t += 16667;
+
+    // Clock drift: transit slowly grows by 3 ms; after two buckets the min follows
+    for (int i = 0; i < 200; i++, t += 16667) {
+        pts = t - off;
+        rp_clock_update(&cs, t + transit + 3000, pts);
+    }
+    pts = t - off;
+    rp_clock_update(&cs, t + transit + 3000, pts);
+    CHECK(rp_clock_ontime_recv(&cs, t + transit + 3000, pts) == t + transit + 3000);
+    t += 16667;
+
+    // Discontinuity (stream restart / RTP timestamp wrap): resets instead of
+    // producing a huge or negative age
+    pts = 42;   // PTS jumped back to ~0
+    rp_clock_update(&cs, t + transit, pts);
+    CHECK(rp_clock_ontime_recv(&cs, t + transit, pts) == t + transit);
+    CHECK(cs.curMin == (int64_t)(t + transit) - 42);
+
+    // Arrival time going backwards also resets
+    rp_clock_update(&cs, 1000, 900);
+    CHECK(cs.curMin == 100 && cs.prevMin == 100);
+    CHECK(rp_clock_ontime_recv(&cs, 1000, 900) == 1000);
+}
+
 // End-to-end: simulated stream. Camera truly rotates with stick input that
 // reaches the host after RTT/2; the frame shows the host state at capture.
 // With a correct latency estimate, reprojected yaw on screen should equal the
@@ -355,6 +407,7 @@ int main(void)
     test_sanitize();
     test_menu();
     test_format();
+    test_clock_sync();
     test_end_to_end();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

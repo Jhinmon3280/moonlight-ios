@@ -76,7 +76,7 @@ static inline void rp_config_defaults(RpConfig* c)
     c->curveExp = 1.5f;
     c->invertY = 0;
     c->latencyOffsetMs = 0.0f;
-    c->marginPct = 5.0f;
+    c->marginPct = 6.0f;
     c->edgeZoom = 1;
     c->showDebug = 0;
 }
@@ -255,6 +255,70 @@ static inline double rp_window_ms(uint64_t displayUs, uint64_t frameRecvUs,
     double sinceRecvMs = displayUs > frameRecvUs ? (double)(displayUs - frameRecvUs) / 1000.0 : 0.0;
     double w = sinceRecvMs + rttMs + hostMs + offsetMs;
     return rp_clampd(w, 0.0, RP_MAX_WINDOW_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Jitter-free frame timing.
+// A frame delayed by network jitter arrives "late", but its content is as old
+// as its capture time. Each frame carries the host's capture timestamp (PTS,
+// host clock). recvUs - ptsUs = clock offset + host/network transit time.
+// The smallest value seen recently is the no-jitter transit, so
+// ptsUs + minDelta is when the frame *would* have arrived without jitter.
+// Using that instead of the real arrival time keeps late frames correctly aged.
+// A two-bucket sliding minimum tracks clock drift; big jumps (stream restart,
+// 32-bit RTP timestamp wrap) reset it.
+// ---------------------------------------------------------------------------
+#define RP_CLOCK_BUCKET_US 1000000LL
+#define RP_CLOCK_RESET_US  1000000LL
+
+typedef struct {
+    int     valid;
+    int64_t curMin;      // min delta in the current bucket
+    int64_t prevMin;     // min delta in the previous bucket
+    uint64_t bucketStartUs;
+} RpClockSync;
+
+static inline void rp_clock_reset(RpClockSync* s)
+{
+    memset(s, 0, sizeof(*s));
+}
+
+static inline void rp_clock_update(RpClockSync* s, uint64_t recvUs, uint64_t ptsUs)
+{
+    int64_t d = (int64_t)recvUs - (int64_t)ptsUs;
+    if (s->valid) {
+        int64_t best = s->curMin < s->prevMin ? s->curMin : s->prevMin;
+        if (d < best - RP_CLOCK_RESET_US || d > best + RP_CLOCK_RESET_US || recvUs < s->bucketStartUs) {
+            s->valid = 0;   // discontinuity: start over
+        }
+    }
+    if (!s->valid) {
+        s->valid = 1;
+        s->curMin = d;
+        s->prevMin = d;
+        s->bucketStartUs = recvUs;
+        return;
+    }
+    if (recvUs - s->bucketStartUs >= (uint64_t)RP_CLOCK_BUCKET_US) {
+        s->prevMin = s->curMin;
+        s->curMin = d;
+        s->bucketStartUs = recvUs;
+    }
+    else if (d < s->curMin) {
+        s->curMin = d;
+    }
+}
+
+// Arrival time the frame would have had with no jitter (never later than recvUs).
+// Call rp_clock_update() for the frame first.
+static inline uint64_t rp_clock_ontime_recv(const RpClockSync* s, uint64_t recvUs, uint64_t ptsUs)
+{
+    if (!s->valid) return recvUs;
+    int64_t best = s->curMin < s->prevMin ? s->curMin : s->prevMin;
+    int64_t est = (int64_t)ptsUs + best;
+    if (est > (int64_t)recvUs) return recvUs;
+    if (est < 0) return 0;
+    return (uint64_t)est;
 }
 
 // ---------------------------------------------------------------------------

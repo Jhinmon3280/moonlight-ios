@@ -1,0 +1,361 @@
+// Unit tests for Limelight/Stream/Reprojection.h
+// Build & run:  cc -std=gnu99 -Wall -Wextra -Werror -O1 -o /tmp/rp_test Reprojection/tests/test_reprojection.c -lm && /tmp/rp_test
+
+#include "../../Limelight/Stream/Reprojection.h"
+
+#include <stdlib.h>
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond) do { g_checks++; if (!(cond)) { g_failures++; \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define NEAR(a, b, eps) do { double _a = (a), _b = (b); g_checks++; if (fabs(_a - _b) > (eps)) { g_failures++; \
+    fprintf(stderr, "FAIL %s:%d: %s = %.6f, expected %.6f\n", __FILE__, __LINE__, #a, _a, _b); } } while (0)
+
+static RpConfig linear_cfg(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    c.deadzone = 0.0f;
+    c.curveExp = 1.0f;
+    c.yawSpeedDeg = 100.0f;
+    c.pitchSpeedDeg = 50.0f;
+    return c;
+}
+
+static void test_curve(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    float x, y;
+
+    rp_apply_curve(&c, 0.05f, 0.05f, &x, &y);           // inside deadzone
+    NEAR(x, 0, 1e-9); NEAR(y, 0, 1e-9);
+
+    rp_apply_curve(&c, 1.0f, 0.0f, &x, &y);             // full right
+    NEAR(x, 1.0, 1e-6); NEAR(y, 0, 1e-9);
+
+    rp_apply_curve(&c, 0.0f, -1.0f, &x, &y);            // full down
+    NEAR(x, 0, 1e-9); NEAR(y, -1.0, 1e-6);
+
+    // Halfway past the deadzone with exponent 1.5
+    float half = 0.1f + 0.45f;
+    rp_apply_curve(&c, half, 0.0f, &x, &y);
+    NEAR(x, pow(0.5, 1.5), 1e-5);
+
+    // Diagonal beyond unit circle is clamped to magnitude 1
+    rp_apply_curve(&c, 1.0f, 1.0f, &x, &y);
+    NEAR(sqrt(x * x + y * y), 1.0, 1e-5);
+    NEAR(x, y, 1e-6);
+}
+
+static void test_history_and_integration(void)
+{
+    RpConfig c = linear_cfg();
+    static RpHistory h;
+    rp_history_reset(&h);
+    double yaw, pitch;
+
+    // Empty history, neutral baseline -> no motion
+    rp_integrate(&h, &c, 0, 1000000, &yaw, &pitch);
+    NEAR(yaw, 0, 1e-9); NEAR(pitch, 0, 1e-9);
+
+    // Full right at t=1s, released at t=1.5s
+    rp_history_push(&h, 1000000, 1.0f, 0.0f);
+    rp_history_push(&h, 1500000, 0.0f, 0.0f);
+    CHECK(h.count == 2);
+
+    // Whole hold: 0.5s * 100 deg/s = 50 deg
+    rp_integrate(&h, &c, 900000, 2000000, &yaw, &pitch);
+    NEAR(yaw, 50.0, 1e-6); NEAR(pitch, 0, 1e-9);
+
+    // Window entirely inside the hold: 0.1s -> 10 deg
+    rp_integrate(&h, &c, 1200000, 1300000, &yaw, &pitch);
+    NEAR(yaw, 10.0, 1e-6);
+
+    // Window straddling the release: 1.45..1.55 -> 0.05s -> 5 deg
+    rp_integrate(&h, &c, 1450000, 1550000, &yaw, &pitch);
+    NEAR(yaw, 5.0, 1e-6);
+
+    // Window after release -> 0
+    rp_integrate(&h, &c, 1600000, 1700000, &yaw, &pitch);
+    NEAR(yaw, 0, 1e-9);
+
+    // Window extending past the newest sample uses sample-and-hold
+    rp_history_push(&h, 3000000, 0.0f, 1.0f);   // full up, still held
+    rp_integrate(&h, &c, 3000000, 3200000, &yaw, &pitch);
+    NEAR(pitch, 10.0, 1e-6);  // 0.2s * 50 deg/s
+
+    // Invert Y flips pitch
+    c.invertY = 1;
+    rp_integrate(&h, &c, 3000000, 3200000, &yaw, &pitch);
+    NEAR(pitch, -10.0, 1e-6);
+    c.invertY = 0;
+
+    // Reversed/empty window
+    rp_integrate(&h, &c, 3200000, 3000000, &yaw, &pitch);
+    NEAR(yaw, 0, 1e-9); NEAR(pitch, 0, 1e-9);
+
+    // Duplicate states are not stored
+    int before = h.count;
+    rp_history_push(&h, 3300000, 0.0f, 1.0f);
+    CHECK(h.count == before);
+
+    // Out-of-order timestamps are clamped to stay monotonic
+    rp_history_push(&h, 100, 0.5f, 0.0f);
+    CHECK(rp_history_at(&h, h.count - 1)->tUs == 3000000);
+
+    // Angle clamp: hold full right for 10 seconds
+    rp_history_reset(&h);
+    rp_history_push(&h, 0 + 1, 1.0f, 0.0f);
+    rp_integrate(&h, &c, 1, 10000001, &yaw, &pitch);
+    NEAR(yaw, RP_MAX_ANGLE_DEG, 1e-9);
+}
+
+static void test_history_overflow(void)
+{
+    RpConfig c = linear_cfg();
+    static RpHistory h;
+    rp_history_reset(&h);
+
+    // Alternate values so none are deduplicated
+    for (int i = 0; i < RP_HISTORY_CAP + 10; i++) {
+        rp_history_push(&h, (uint64_t)(i + 1) * 1000, (i % 2) ? 1.0f : 0.5f, 0.0f);
+    }
+    CHECK(h.count == RP_HISTORY_CAP);
+    // Oldest remaining is sample index 10 (t = 11ms); baseline is sample 9's value
+    CHECK(rp_history_at(&h, 0)->tUs == 11000);
+    NEAR(h.baseX, 1.0, 1e-9);   // i = 9 is odd -> 1.0
+
+    // Integrating before the oldest sample uses the baseline
+    double yaw, pitch;
+    rp_integrate(&h, &c, 10000, 11000, &yaw, &pitch);
+    NEAR(yaw, 0.001 * 100.0, 1e-6);  // 1ms at full right
+
+    // Newest sample is last pushed
+    CHECK(rp_history_at(&h, h.count - 1)->tUs == (uint64_t)(RP_HISTORY_CAP + 10) * 1000);
+}
+
+static void test_window(void)
+{
+    // displayed 8ms after first packet, 12ms RTT, 4.5ms host, +5 offset
+    NEAR(rp_window_ms(1008000, 1000000, 12.0, 4.5, 5.0), 29.5, 1e-9);
+    // display time before receive time (clock edge) -> treated as 0
+    NEAR(rp_window_ms(1000000, 1008000, 10.0, 0.0, 0.0), 10.0, 1e-9);
+    // negative total clamps to 0
+    NEAR(rp_window_ms(1000000, 1000000, 0.0, 0.0, -50.0), 0.0, 1e-9);
+    // huge clamps to max
+    NEAR(rp_window_ms(10000000, 0, 0.0, 0.0, 0.0), RP_MAX_WINDOW_MS, 1e-9);
+}
+
+static void test_transform(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);   // fov 90, margin 5%, zoom on
+    c.marginPct = 20.0f;
+
+    // 90deg FOV, width 1000 -> f = 500. Yaw 5deg right -> dx = -500*tan(5deg)
+    RpTransform t = rp_compute_transform(&c, 5.0, 0.0, 1000.0, 500.0);
+    NEAR(t.dx, -500.0 * tan(5.0 * RP_PI / 180.0), 1e-6);
+    NEAR(t.dy, 0.0, 1e-9);
+    NEAR(t.scale, 1.4, 1e-6);
+
+    // Pitch up -> world moves down (+dy)
+    t = rp_compute_transform(&c, 0.0, 3.0, 1000.0, 500.0);
+    NEAR(t.dy, 500.0 * tan(3.0 * RP_PI / 180.0), 1e-6);
+
+    // Clamped to margin
+    c.marginPct = 5.0f;
+    t = rp_compute_transform(&c, -40.0, -40.0, 1000.0, 500.0);
+    NEAR(t.dx, 50.0, 1e-9);     // yaw left -> world right, clamped to 5% of 1000
+    NEAR(t.dy, -25.0, 1e-9);    // pitch down -> world up, clamped to 5% of 500
+
+    // Black edges: no zoom
+    c.edgeZoom = 0;
+    t = rp_compute_transform(&c, 0.0, 0.0, 1000.0, 500.0);
+    NEAR(t.scale, 1.0, 1e-9);
+
+    // Degenerate size
+    t = rp_compute_transform(&c, 10.0, 10.0, 0.0, 0.0);
+    NEAR(t.dx, 0.0, 1e-9); NEAR(t.dy, 0.0, 1e-9);
+}
+
+static void test_sanitize(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    c.yawSpeedDeg = -5;
+    c.hfovDeg = 1000;
+    c.deadzone = 0.0f / 0.0f;  // NaN
+    c.enabled = 7;
+    rp_config_sanitize(&c);
+    NEAR(c.yawSpeedDeg, 5.0, 1e-9);
+    NEAR(c.hfovDeg, 150.0, 1e-9);
+    NEAR(c.deadzone, 0.0, 1e-9);
+    CHECK(c.enabled == 1);
+
+    RpConfig d;
+    rp_config_defaults(&d);
+    RpConfig e = d;
+    rp_config_sanitize(&e);
+    CHECK(memcmp(&d, &e, sizeof(d)) == 0);   // defaults already valid
+}
+
+static void test_menu(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    RpMenu m;
+    rp_menu_reset(&m);
+
+    // Normal play passes through
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_A) == RP_ACT_SEND);
+    CHECK(rp_menu_on_input(&m, &c, 0) == RP_ACT_SEND);
+
+    // L3 alone does not open; L3 then R3 opens
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_LS_CLK) == RP_ACT_SEND);
+    CHECK(rp_menu_on_input(&m, &c, RP_MENU_COMBO) == RP_ACT_SEND_NEUTRAL);
+    CHECK(m.active);
+    // Still holding the combo: swallowed, menu stays open
+    CHECK(rp_menu_on_input(&m, &c, RP_MENU_COMBO) == RP_ACT_SKIP);
+    CHECK(m.active);
+    CHECK(rp_menu_on_input(&m, &c, 0) == RP_ACT_SKIP);
+
+    // Navigate down to yaw and increase it
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_DOWN) == RP_ACT_SKIP);
+    rp_menu_on_input(&m, &c, 0);
+    CHECK(m.item == RP_ITEM_YAW);
+    rp_menu_on_input(&m, &c, RP_BTN_RIGHT);
+    rp_menu_on_input(&m, &c, 0);
+    NEAR(c.yawSpeedDeg, 185.0, 1e-6);
+    rp_menu_on_input(&m, &c, RP_BTN_RB);   // big step
+    rp_menu_on_input(&m, &c, 0);
+    NEAR(c.yawSpeedDeg, 235.0, 1e-6);
+    // Holding a button does not repeat
+    rp_menu_on_input(&m, &c, RP_BTN_RIGHT);
+    rp_menu_on_input(&m, &c, RP_BTN_RIGHT);
+    rp_menu_on_input(&m, &c, 0);
+    NEAR(c.yawSpeedDeg, 240.0, 1e-6);
+    // Y resets the item
+    rp_menu_on_input(&m, &c, RP_BTN_Y);
+    rp_menu_on_input(&m, &c, 0);
+    NEAR(c.yawSpeedDeg, 180.0, 1e-6);
+
+    // Up from the first item wraps to the last
+    rp_menu_on_input(&m, &c, RP_BTN_UP);
+    rp_menu_on_input(&m, &c, 0);
+    rp_menu_on_input(&m, &c, RP_BTN_UP);
+    rp_menu_on_input(&m, &c, 0);
+    CHECK(m.item == RP_ITEM_COUNT - 1);
+
+    // Toggle debug with A
+    rp_menu_on_input(&m, &c, RP_BTN_A);
+    rp_menu_on_input(&m, &c, 0);
+    CHECK(c.showDebug == 1);
+
+    // Deadzone stepping stays clean (no float drift)
+    m.item = RP_ITEM_DEADZONE;
+    for (int i = 0; i < 7; i++) { rp_menu_on_input(&m, &c, RP_BTN_RIGHT); rp_menu_on_input(&m, &c, 0); }
+    NEAR(c.deadzone, 0.17, 1e-6);
+
+    // B closes, marks dirty, and swallows input until fully released
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_B) == RP_ACT_SKIP);
+    CHECK(!m.active && m.dirty && m.waitRelease);
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_B) == RP_ACT_SKIP);
+    CHECK(rp_menu_on_input(&m, &c, 0) == RP_ACT_SEND);
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_B) == RP_ACT_SEND);   // B reaches game again
+    rp_menu_on_input(&m, &c, 0);
+
+    // Reopen and close with the combo
+    CHECK(rp_menu_on_input(&m, &c, RP_MENU_COMBO) == RP_ACT_SEND_NEUTRAL);
+    rp_menu_on_input(&m, &c, 0);
+    CHECK(rp_menu_on_input(&m, &c, RP_MENU_COMBO) == RP_ACT_SKIP);
+    CHECK(!m.active);
+    CHECK(rp_menu_on_input(&m, &c, 0) == RP_ACT_SEND);
+
+    // Range limits hold under repeated presses
+    m.active = 1; m.item = RP_ITEM_FOV; m.prevFlags = 0;
+    for (int i = 0; i < 50; i++) { rp_menu_on_input(&m, &c, RP_BTN_RB); rp_menu_on_input(&m, &c, 0); }
+    NEAR(c.hfovDeg, 150.0, 1e-6);
+    m.item = RP_ITEM_OFFSET;
+    for (int i = 0; i < 50; i++) { rp_menu_on_input(&m, &c, RP_BTN_LB); rp_menu_on_input(&m, &c, 0); }
+    NEAR(c.latencyOffsetMs, -100.0, 1e-6);
+}
+
+static void test_format(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    RpMenu m;
+    rp_menu_reset(&m);
+    m.item = RP_ITEM_YAW;
+    char buf[1024];
+    rp_menu_format(&m, &c, "The Division 2", buf, sizeof(buf));
+    CHECK(strstr(buf, "[The Division 2]") != NULL);
+    CHECK(strstr(buf, "> Turn speed X: 180 deg/s") != NULL);
+    CHECK(strstr(buf, "  Reprojection: ON") != NULL);
+    CHECK(strstr(buf, "save & close") != NULL);
+
+    // Tiny buffers must not overflow and must stay terminated
+    char small[16];
+    memset(small, 'Z', sizeof(small));
+    rp_menu_format(&m, &c, "x", small, sizeof(small));
+    CHECK(memchr(small, 0, sizeof(small)) != NULL);
+    char one[1];
+    rp_menu_format(&m, &c, "x", one, sizeof(one));
+    CHECK(one[0] == 0);
+}
+
+// End-to-end: simulated stream. Camera truly rotates with stick input that
+// reaches the host after RTT/2; the frame shows the host state at capture.
+// With a correct latency estimate, reprojected yaw on screen should equal the
+// yaw the client "expects" right now (no lag in camera motion).
+static void test_end_to_end(void)
+{
+    RpConfig c = linear_cfg();
+    c.marginPct = 20.0f;
+    static RpHistory h;
+    rp_history_reset(&h);
+
+    const double rttMs = 20.0, hostMs = 5.0, netDownMs = rttMs / 2;
+    // Stick pattern: full right from 100ms to 400ms, half left 600..800ms
+    rp_history_push(&h, 100000, 1.0f, 0.0f);
+    rp_history_push(&h, 400000, 0.0f, 0.0f);
+    rp_history_push(&h, 600000, -0.5f, 0.0f);
+    rp_history_push(&h, 800000, 0.0f, 0.0f);
+
+    double maxErr = 0.0;
+    for (uint64_t displayUs = 50000; displayUs < 1000000; displayUs += 8333) {
+        // Frame shown at displayUs was received 6ms earlier
+        uint64_t recvUs = displayUs - 6000;
+        uint64_t captureUs = recvUs - (uint64_t)((netDownMs + hostMs) * 1000);
+        // Host state at capture = all input sent before (capture - RTT/2)
+        uint64_t hostSeesUntil = captureUs - (uint64_t)(rttMs / 2 * 1000);
+        double frameYaw, p, expectedYaw;
+        rp_integrate(&h, &c, 0, hostSeesUntil, &frameYaw, &p);
+        rp_integrate(&h, &c, 0, displayUs, &expectedYaw, &p);
+
+        double w = rp_window_ms(displayUs, recvUs, rttMs, hostMs, 0.0);
+        double corr;
+        rp_integrate(&h, &c, displayUs - (uint64_t)(w * 1000), displayUs, &corr, &p);
+        double err = fabs(frameYaw + corr - expectedYaw);
+        if (err > maxErr) maxErr = err;
+    }
+    NEAR(maxErr, 0.0, 1e-6);
+}
+
+int main(void)
+{
+    test_curve();
+    test_history_and_integration();
+    test_history_overflow();
+    test_window();
+    test_transform();
+    test_sanitize();
+    test_menu();
+    test_format();
+    test_end_to_end();
+    printf("%d checks, %d failures\n", g_checks, g_failures);
+    return g_failures ? 1 : 0;
+}

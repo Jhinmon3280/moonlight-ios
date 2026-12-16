@@ -22,6 +22,105 @@
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
+#pragma mark - Reprojection shared state
+
+#import "ReprojectionBridge.h"
+#include <pthread.h>
+
+// The portable core uses its own button bits; make sure they match Moonlight's
+#if (RP_BTN_UP != UP_FLAG) || (RP_BTN_DOWN != DOWN_FLAG) || (RP_BTN_LEFT != LEFT_FLAG) || \
+    (RP_BTN_RIGHT != RIGHT_FLAG) || (RP_BTN_LS_CLK != LS_CLK_FLAG) || (RP_BTN_RS_CLK != RS_CLK_FLAG) || \
+    (RP_BTN_LB != LB_FLAG) || (RP_BTN_RB != RB_FLAG) || (RP_BTN_A != A_FLAG) || (RP_BTN_B != B_FLAG) || \
+    (RP_BTN_X != X_FLAG) || (RP_BTN_Y != Y_FLAG)
+#error "Reprojection button bits don't match moonlight-common-c"
+#endif
+
+static pthread_mutex_t s_rpLock = PTHREAD_MUTEX_INITIALIZER;
+static RpConfig s_rpConfig;
+static RpHistory s_rpHistory;
+static RpMenu s_rpMenu;
+static NSString* s_rpProfile = @"default";
+
+static NSString* RpDefaultsKey(NSString* profile)
+{
+    return [@"ReprojectionProfile." stringByAppendingString:profile];
+}
+
+void RpBridgeLoadProfile(NSString* appName)
+{
+    if (appName.length == 0) {
+        appName = @"default";
+    }
+
+    RpConfig cfg;
+    rp_config_defaults(&cfg);
+
+    NSDictionary* saved = [[NSUserDefaults standardUserDefaults] dictionaryForKey:RpDefaultsKey(appName)];
+    if (saved != nil) {
+#define RP_LOAD_INT(field) if ([saved[@#field] isKindOfClass:[NSNumber class]]) cfg.field = [saved[@#field] intValue]
+#define RP_LOAD_FLOAT(field) if ([saved[@#field] isKindOfClass:[NSNumber class]]) cfg.field = [saved[@#field] floatValue]
+        RP_LOAD_INT(enabled);
+        RP_LOAD_FLOAT(yawSpeedDeg);
+        RP_LOAD_FLOAT(pitchSpeedDeg);
+        RP_LOAD_FLOAT(hfovDeg);
+        RP_LOAD_FLOAT(deadzone);
+        RP_LOAD_FLOAT(curveExp);
+        RP_LOAD_INT(invertY);
+        RP_LOAD_FLOAT(latencyOffsetMs);
+        RP_LOAD_FLOAT(marginPct);
+        RP_LOAD_INT(edgeZoom);
+        RP_LOAD_INT(showDebug);
+#undef RP_LOAD_INT
+#undef RP_LOAD_FLOAT
+    }
+    rp_config_sanitize(&cfg);
+
+    pthread_mutex_lock(&s_rpLock);
+    s_rpConfig = cfg;
+    rp_history_reset(&s_rpHistory);
+    rp_menu_reset(&s_rpMenu);
+    s_rpProfile = [appName copy];
+    pthread_mutex_unlock(&s_rpLock);
+
+    Log(LOG_I, @"Reprojection profile '%@' loaded (enabled=%d)", appName, cfg.enabled);
+}
+
+static void RpSaveProfile(const RpConfig* cfg, NSString* profile)
+{
+    NSDictionary* dict = @{
+        @"enabled": @(cfg->enabled),
+        @"yawSpeedDeg": @(cfg->yawSpeedDeg),
+        @"pitchSpeedDeg": @(cfg->pitchSpeedDeg),
+        @"hfovDeg": @(cfg->hfovDeg),
+        @"deadzone": @(cfg->deadzone),
+        @"curveExp": @(cfg->curveExp),
+        @"invertY": @(cfg->invertY),
+        @"latencyOffsetMs": @(cfg->latencyOffsetMs),
+        @"marginPct": @(cfg->marginPct),
+        @"edgeZoom": @(cfg->edgeZoom),
+        @"showDebug": @(cfg->showDebug),
+    };
+    [[NSUserDefaults standardUserDefaults] setObject:dict forKey:RpDefaultsKey(profile)];
+}
+
+int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightStickY)
+{
+    uint64_t nowUs = LiGetMicroseconds();
+
+    pthread_mutex_lock(&s_rpLock);
+    int action = rp_menu_on_input(&s_rpMenu, &s_rpConfig, buttonFlags);
+    if (action == RP_ACT_SEND) {
+        rp_history_push(&s_rpHistory, nowUs, rp_axis_from_raw(rightStickX), rp_axis_from_raw(rightStickY));
+    }
+    else {
+        // The host sees a released stick while the menu holds input back
+        rp_history_push(&s_rpHistory, nowUs, 0.0f, 0.0f);
+    }
+    pthread_mutex_unlock(&s_rpLock);
+
+    return action;
+}
+
 @implementation VideoDecoderRenderer {
     StreamView* _view;
     id<ConnectionCallbacks> _callbacks;
@@ -37,6 +136,15 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     
     CADisplayLink* _displayLink;
     BOOL framePacing;
+    
+    // Reprojection: timing of the frame currently on screen + overlay
+    BOOL _rpHaveFrame;
+    uint64_t _rpFrameRecvUs;
+    double _rpFrameHostMs;
+    UIView* _rpOverlay;
+    UILabel* _rpLabel;
+    NSString* _rpLabelText;
+    CFTimeInterval _rpLastDebugUpdate;
 }
 
 - (void)reinitializeDisplayLayer
@@ -152,6 +260,149 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 }
             }
         }
+    }
+    
+    [self updateReprojection:sender];
+}
+
+#pragma mark - Reprojection
+
+- (void)updateReprojection:(CADisplayLink *)link
+{
+    if (displayLayer == nil) {
+        return;
+    }
+    
+    // When will this refresh reach the screen, on Moonlight's microsecond clock?
+    uint64_t nowUs = LiGetMicroseconds();
+    double aheadS = link.targetTimestamp - CACurrentMediaTime();
+    if (!(aheadS > 0.0)) aheadS = 0.0;
+    if (aheadS > 0.1) aheadS = 0.1;
+    uint64_t displayUs = nowUs + (uint64_t)(aheadS * 1000000.0);
+    
+    uint32_t rttMs = 0;
+    if (!LiGetEstimatedRttInfo(&rttMs, NULL)) {
+        rttMs = 0;
+    }
+    
+    RpConfig cfg;
+    RpConfig saveCfg;
+    memset(&saveCfg, 0, sizeof(saveCfg));
+    BOOL menuActive, needsSave = NO;
+    NSString* profile;
+    double windowMs = 0.0, yawDeg = 0.0, pitchDeg = 0.0;
+    char menuText[1024];
+    menuText[0] = 0;
+    
+    pthread_mutex_lock(&s_rpLock);
+    cfg = s_rpConfig;
+    menuActive = s_rpMenu.active;
+    profile = s_rpProfile;
+    if (s_rpMenu.dirty) {
+        s_rpMenu.dirty = 0;
+        saveCfg = s_rpConfig;
+        needsSave = YES;
+    }
+    if (cfg.enabled && !menuActive && _rpHaveFrame) {
+        windowMs = rp_window_ms(displayUs, _rpFrameRecvUs, (double)rttMs, _rpFrameHostMs, cfg.latencyOffsetMs);
+        uint64_t windowUs = (uint64_t)(windowMs * 1000.0);
+        uint64_t startUs = displayUs > windowUs ? displayUs - windowUs : 0;
+        rp_integrate(&s_rpHistory, &cfg, startUs, displayUs, &yawDeg, &pitchDeg);
+    }
+    if (menuActive) {
+        rp_menu_format(&s_rpMenu, &cfg, profile.UTF8String, menuText, sizeof(menuText));
+    }
+    pthread_mutex_unlock(&s_rpLock);
+    
+    if (needsSave) {
+        RpSaveProfile(&saveCfg, profile);
+    }
+    
+    // Apply the shift to the video layer (no implicit animation)
+    CGAffineTransform xform = CGAffineTransformIdentity;
+    RpTransform t = { 0.0, 0.0, 1.0 };
+    if (cfg.enabled && !menuActive) {
+        CGSize size = displayLayer.bounds.size;
+        t = rp_compute_transform(&cfg, yawDeg, pitchDeg, size.width, size.height);
+        xform = CGAffineTransformMake(t.scale, 0, 0, t.scale, t.dx, t.dy);
+    }
+    if (!CGAffineTransformEqualToTransform(displayLayer.affineTransform, xform)) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        displayLayer.affineTransform = xform;
+        [CATransaction commit];
+    }
+    
+    // Overlay: menu always refreshes, debug stats ~10 times a second
+    NSString* text = nil;
+    if (menuActive) {
+        text = [NSString stringWithUTF8String:menuText];
+    }
+    else if (cfg.showDebug) {
+        if (link.timestamp - _rpLastDebugUpdate < 0.1 && _rpLabelText != nil) {
+            return;
+        }
+        _rpLastDebugUpdate = link.timestamp;
+        double sinceRecvMs = (_rpHaveFrame && displayUs > _rpFrameRecvUs) ? (displayUs - _rpFrameRecvUs) / 1000.0 : 0.0;
+        text = [NSString stringWithFormat:
+                @"REPROJECTION %@  (L3+R3: settings)\n"
+                @"RTT %u ms  host %.1f ms  frame age %.1f ms  offset %+.0f ms\n"
+                @"window %.1f ms  yaw %+.2f deg  pitch %+.2f deg\n"
+                @"shift %+.0f, %+.0f pt  zoom %.2fx",
+                cfg.enabled ? @"ON" : @"OFF",
+                rttMs, _rpFrameHostMs, sinceRecvMs, cfg.latencyOffsetMs,
+                windowMs, yawDeg, pitchDeg,
+                t.dx, t.dy, t.scale];
+    }
+    [self setReprojectionOverlayText:text];
+}
+
+- (void)setReprojectionOverlayText:(NSString*)text
+{
+    if (text == nil) {
+        if (_rpOverlay != nil && !_rpOverlay.hidden) {
+            _rpOverlay.hidden = YES;
+        }
+        _rpLabelText = nil;
+        return;
+    }
+    
+    if (_rpOverlay == nil) {
+        _rpOverlay = [[UIView alloc] init];
+        _rpOverlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.75];
+        _rpOverlay.userInteractionEnabled = NO;
+        _rpOverlay.layer.cornerRadius = 8;
+        _rpOverlay.clipsToBounds = YES;
+        
+        _rpLabel = [[UILabel alloc] init];
+        _rpLabel.numberOfLines = 0;
+        _rpLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
+        _rpLabel.textColor = [UIColor whiteColor];
+        _rpLabel.textAlignment = NSTextAlignmentLeft;
+        [_rpOverlay addSubview:_rpLabel];
+        [_view addSubview:_rpOverlay];
+    }
+    
+    if (![text isEqualToString:_rpLabelText]) {
+        _rpLabelText = text;
+        _rpLabel.text = text;
+        
+        const CGFloat pad = 8;
+        UIEdgeInsets safe = _view.safeAreaInsets;
+        CGFloat maxWidth = MAX(_view.bounds.size.width - safe.left - safe.right - 24 - 2 * pad, 100);
+        CGSize fit = [_rpLabel sizeThatFits:CGSizeMake(maxWidth, CGFLOAT_MAX)];
+        fit.width = MIN(ceil(fit.width), maxWidth);
+        fit.height = ceil(fit.height);
+        _rpLabel.frame = CGRectMake(pad, pad, fit.width, fit.height);
+        _rpOverlay.frame = CGRectMake(safe.left + 12, safe.top + 12, fit.width + 2 * pad, fit.height + 2 * pad);
+    }
+    
+    // Keep the overlay visible and on top of anything added after it
+    if (_rpOverlay.hidden) {
+        _rpOverlay.hidden = NO;
+    }
+    if (_view.subviews.lastObject != _rpOverlay) {
+        [_view bringSubviewToFront:_rpOverlay];
     }
 }
 
@@ -621,6 +872,14 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+    
+    // Remember when this frame arrived so reprojection knows how stale it is
+    self->_rpHaveFrame = YES;
+    self->_rpFrameRecvUs = du->receiveTimeUs;
+    if (du->frameHostProcessingLatency != 0) {
+        // Zero means "not provided" or a repeated frame: keep the last value
+        self->_rpFrameHostMs = du->frameHostProcessingLatency / 10.0;
+    }
     
     if (du->frameType == FRAME_TYPE_IDR) {
         // Ensure the layer is visible now

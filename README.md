@@ -1,3 +1,10 @@
+# Moonlight RP (reprojection fork)
+
+> This fork adds **latency-hiding camera reprojection**, so turning the camera in streamed games feels instant.
+> See [Reprojection/README.md](Reprojection/README.md) for how it works, sideloading without a Mac, controls and calibration.
+
+---
+
 # Moonlight iOS/tvOS
 
 [![CI](https://github.com/moonlight-stream/moonlight-ios/actions/workflows/ci.yml/badge.svg)](https://github.com/moonlight-stream/moonlight-ios/actions/workflows/ci.yml)

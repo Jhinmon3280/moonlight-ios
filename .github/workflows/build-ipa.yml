@@ -1,0 +1,73 @@
+name: Build sideloadable IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  core-tests:
+    name: Reprojection core tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build and run unit tests (gcc + sanitizers)
+        run: |
+          gcc -std=gnu99 -Wall -Wextra -Werror -Wshadow -O1 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o rp_test Reprojection/tests/test_reprojection.c -lm
+          ./rp_test
+
+  ipa:
+    name: Build unsigned IPA
+    needs: core-tests
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Download dependencies
+        run: python3 setup-deps.py
+
+      - name: Download iOS platform
+        run: xcodebuild -downloadPlatform iOS
+
+      - name: Build (Release, iphoneos, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project Moonlight.xcodeproj -scheme Moonlight \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.moonlight-reprojection.Moonlight \
+            build
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/Moonlight.app"
+          test -d "$APP" || { echo "App bundle not found at $APP"; exit 1; }
+          rm -rf Payload MoonlightRP.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry MoonlightRP.ipa Payload
+          ls -lh MoonlightRP.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: MoonlightRP-ipa
+          path: MoonlightRP.ipa
+          if-no-files-found: error

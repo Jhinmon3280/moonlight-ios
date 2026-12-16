@@ -14,6 +14,8 @@
 #import "DataManager.h"
 #include "Limelight.h"
 
+#import "../Stream/ReprojectionBridge.h"
+
 @import GameController;
 @import AudioToolbox;
 
@@ -352,9 +354,25 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
             
             // Player 1 is always present for OSC
-            LiSendMultiControllerEvent(_multiController ? controller.playerIndex : 0, [self getActiveGamepadMask],
-                                       buttonFlags, leftTrigger, rightTrigger,
-                                       leftStickX, leftStickY, rightStickX, rightStickY);
+            uint8_t controllerNumber = _multiController ? controller.playerIndex : 0;
+
+            // Reprojection: player 1's input feeds the camera predictor and the
+            // in-stream settings menu (L3+R3), which can hold input back from the game.
+            int rpAction = RP_ACT_SEND;
+            if (controllerNumber == 0) {
+                rpAction = RpBridgeOnControllerState((int)buttonFlags, rightStickX, rightStickY);
+            }
+
+            if (rpAction == RP_ACT_SEND) {
+                LiSendMultiControllerEvent(controllerNumber, [self getActiveGamepadMask],
+                                           buttonFlags, leftTrigger, rightTrigger,
+                                           leftStickX, leftStickY, rightStickX, rightStickY);
+            }
+            else if (rpAction == RP_ACT_SEND_NEUTRAL) {
+                // Release everything on the host while the menu is open
+                LiSendMultiControllerEvent(controllerNumber, [self getActiveGamepadMask],
+                                           0, 0, 0, 0, 0, 0, 0);
+            }
         }
     }
     [_controllerStreamLock unlock];
@@ -1041,6 +1059,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _multiController = streamConfig.multiController;
     _swapABXYButtons = streamConfig.swapABXYButtons;
     _delegate = delegate;
+
+    // Per-game reprojection settings
+    RpBridgeLoadProfile(streamConfig.appName);
 
     _oscController = [[Controller alloc] init];
     _oscController.playerIndex = 0;

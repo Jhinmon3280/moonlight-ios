@@ -3,8 +3,8 @@
 // Models: a player's right stick (flicks, sustained turns, tracking), a PC game
 // running at the stream frame rate with its own input lag, Wi-Fi with jitter and
 // spikes, host encode time, client decode, and the phone's display refresh.
-// It then measures the camera angle the player SEES vs the angle they would see
-// playing locally on the PC (same game lag, zero streaming lag).
+// It then measures the camera angle the player SEES vs the angle of an instant
+// response to the stick (no streaming lag and no game lag).
 //
 // Uses the real functions from Limelight/Stream/Reprojection.h.
 //
@@ -48,6 +48,7 @@ typedef struct {
 // Per-ms arrays
 static float g_stickX[SIM_MS + 1];        // client-side stick (what the player does)
 static float g_hostStickX[SIM_MS + 1];    // stick state as the host sees it
+static float g_localStickX[SIM_MS + 1];   // controller reports as a local game sees them
 static double g_localYaw[SIM_MS + 1];     // camera yaw if played locally
 static double g_hostYaw[SIM_MS + 1];      // camera yaw on the streaming host
 
@@ -113,10 +114,13 @@ static void deliver_inputs(const Scenario* sc)
         lastArrivalMs = a;
         arr[k] = a;
     }
-    int k = 0;
+    int k = 0, kl = 0;
+    float localVal = 0;
     for (ms = 0; ms <= SIM_MS; ms++) {
         while (k < nReports && arr[k] <= ms) hostVal = val[k++];
         g_hostStickX[ms] = hostVal;
+        while (kl < nReports && g_reportUs[kl] <= (uint64_t)ms * 1000) localVal = val[kl++];
+        g_localStickX[ms] = localVal;
     }
     free(arr);
     free(val);
@@ -129,7 +133,7 @@ static void integrate_cameras(const RpConfig* c)
         g_localYaw[ms] = ly;
         g_hostYaw[ms] = hy;
         float ox, oy;
-        rp_apply_curve(c, g_stickX[ms], 0, &ox, &oy);
+        rp_apply_curve(c, g_localStickX[ms], 0, &ox, &oy);
         ly += ox * c->yawSpeedDeg / 1000.0;
         rp_apply_curve(c, g_hostStickX[ms], 0, &ox, &oy);
         hy += ox * c->yawSpeedDeg / 1000.0;
@@ -186,6 +190,7 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
     truth.curveExp = 1.5f;
     RpConfig cfg = truth;                       // what the user calibrated
     cfg.yawSpeedDeg = (float)(truth.yawSpeedDeg * speedMiscal);
+    cfg.latencyOffsetMs = GAME_LAG_US / 1000.0f;   // perfectly calibrated: includes the game's own lag
     if (g_cfgOverride) cfg = *g_cfgOverride;
     cfg.marginPct = (float)marginPct;
 
@@ -239,12 +244,14 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
         }
         RpClockSync cs;
         rp_clock_reset(&cs);
+        double calHostAvg = 0.0;
         uint64_t prevT = 0;
         double prevYaw = 0;
         for (int k = 0; k < nFrames; k++) {
             rp_clock_update(&cs, fr[k].recvUs, fr[k].ptsUs);
-            uint64_t onTime = rp_clock_ontime_recv(&cs, fr[k].recvUs, fr[k].ptsUs);
-            uint64_t contentUs = onTime - (uint64_t)((rttEstMs + fr[k].hostMs) * 1000);
+            uint64_t onTime = rp_clock_typical_recv(&cs, fr[k].recvUs, fr[k].ptsUs);
+            calHostAvg = calHostAvg <= 0 ? fr[k].hostMs : calHostAvg + 0.05 * (fr[k].hostMs - calHostAvg);
+            uint64_t contentUs = onTime - (uint64_t)((rttEstMs + calHostAvg) * 1000);
             if (fr[k].readyUs >= SIM_CAL_START_US && fr[k].readyUs < calEnd && prevT) {
                 double dx = -f * (fr[k].contentYaw - prevYaw) * RP_PI / 180.0 + (urand() - 0.5) * 0.0006;
                 rp_cal_add_frame(g_cal, prevT, contentUs, dx, 0.0, 0.95, 0.1);
@@ -261,6 +268,7 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
         int nextReport = 0;
         int next = 0, shown = -1;
         uint64_t shownRecvOnTime = 0;
+        double hostAvg = 0.0;
         size_t cap = (size_t)(SIM_SECONDS * sc->displayHz + 8);
         double* errs = malloc(sizeof(double) * cap);
         long n = 0;
@@ -276,7 +284,8 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
                 while (next < nFrames && fr[next].readyUs <= (uint64_t)nextSubmitTick) {
                     shown = next;
                     rp_clock_update(&cs, fr[next].recvUs, fr[next].ptsUs);
-                    shownRecvOnTime = rp_clock_ontime_recv(&cs, fr[next].recvUs, fr[next].ptsUs);
+                    shownRecvOnTime = rp_clock_typical_recv(&cs, fr[next].recvUs, fr[next].ptsUs);
+                    hostAvg = hostAvg <= 0 ? fr[next].hostMs : hostAvg + 0.05 * (fr[next].hostMs - hostAvg);
                     next++;
                 }
                 nextSubmitTick += streamPeriodUs;
@@ -292,7 +301,8 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
             double corr = 0.0;
             if (m != M_NONE) {
                 uint64_t ageBase = (m == M_RECV) ? fr[shown].recvUs : shownRecvOnTime;
-                double w = rp_window_ms(displayUs, ageBase, rttEstMs, fr[shown].hostMs, 0.0);
+                double hostForWindow = (m == M_RECV) ? fr[shown].hostMs : hostAvg;
+                double w = rp_window_ms(displayUs, ageBase, rttEstMs, hostForWindow, cfg.latencyOffsetMs);
                 double yaw, pitch;
                 rp_integrate(&hist, &cfg, displayUs - (uint64_t)(w * 1000), displayUs, &yaw, &pitch);
                 RpTransform t = rp_compute_transform(&cfg, yaw, 0.0, 1.0, 9.0 / 16.0);
@@ -307,7 +317,9 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
             for (int s = 0; s < sub; s++) {
                 double tDisp = (displayUs + s * dispPeriodUs) / 1000.0;
                 double seen = fr[shown].contentYaw + corr;
-                double ideal = yaw_at(g_localYaw, tDisp - GAME_LAG_US / 1000.0);
+                // Instant response from the real game: its camera once the input
+                // given now arrives (see sim_session.c for why the game's camera)
+                double ideal = yaw_at(g_hostYaw, tDisp + sc->netOneWayMs + 0.5 * sc->jitterMeanMs);
                 double e = seen - ideal;
                 if ((size_t)n < cap) errs[n] = fabs(e);
                 n++;
@@ -360,7 +372,7 @@ int main(void)
     rp_config_defaults(&d);
     const double m = d.marginPct;   // shipped default max shift
 
-    printf("Camera error = angle on screen vs angle when playing locally (lower is better)\n");
+    printf("Camera error = angle on screen vs an instant response to the stick (lower is better)\n");
     report(&home, 1.0, m, 80);
     report(&home120, 1.0, m, 75);
     report(&busy, 1.0, m, 70);

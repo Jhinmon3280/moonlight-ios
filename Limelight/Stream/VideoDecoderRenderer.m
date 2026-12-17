@@ -44,6 +44,9 @@ static RpMenu s_rpMenu;
 static NSString* s_rpProfile = @"default";
 static double s_rpDisplayScale = 1.0;   // main thread only
 static RpCalib s_rpCal;                 // auto-calibration recording (guarded by s_rpLock)
+static RpAutoZoom s_rpAutoZoom;         // auto zoom learning (guarded by s_rpLock)
+static CFTimeInterval s_rpAutoZoomLast; // main thread only
+static float s_rpAutoZoomSaved;         // margin last written to the profile (guarded by s_rpLock)
 
 double RpBridgeDisplayScale(void)
 {
@@ -89,6 +92,8 @@ void RpBridgeLoadProfile(NSString* appName)
     s_rpConfig = cfg;
     rp_history_reset(&s_rpHistory);
     rp_menu_reset(&s_rpMenu);
+    rp_az_reset(&s_rpAutoZoom);   // learns fresh each stream, starting from the saved zoom
+    s_rpAutoZoomSaved = cfg.marginPct;
     s_rpProfile = [appName copy];
     pthread_mutex_unlock(&s_rpLock);
 
@@ -645,6 +650,21 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         uint64_t windowUs = (uint64_t)(windowMs * 1000.0);
         uint64_t startUs = displayUs > windowUs ? displayUs - windowUs : 0;
         rp_integrate(&s_rpHistory, &cfg, startUs, displayUs, &yawDeg, &pitchDeg);
+        
+        // Auto zoom: learn how much border this game needs; only glides while still
+        double dt = s_rpAutoZoomLast > 0 ? link.timestamp - s_rpAutoZoomLast : 0.0;
+        if (dt > 0.0 && rp_az_step(&s_rpAutoZoom, &s_rpConfig, yawDeg, pitchDeg, dt) != RP_AZ_NONE) {
+            cfg.marginPct = s_rpConfig.marginPct;
+            // Persist the learned zoom once it has moved a noticeable amount
+            if (fabsf(s_rpConfig.marginPct - s_rpAutoZoomSaved) >= 1.0f && !s_rpAutoZoom.moving) {
+                s_rpAutoZoomSaved = s_rpConfig.marginPct;
+                saveCfg = s_rpConfig;
+                needsSave = YES;
+            }
+        }
+    }
+    if (link.timestamp > s_rpAutoZoomLast) {
+        s_rpAutoZoomLast = link.timestamp;
     }
     if (menuActive) {
         rp_menu_format(&s_rpMenu, &cfg, profile.UTF8String, menuText, sizeof(menuText));
@@ -1239,10 +1259,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     // Remember when this frame arrived so reprojection knows how stale it is
     self->_rpHaveFrame = YES;
     rp_clock_update(&self->_rpClock, du->receiveTimeUs, du->presentationTimeUs);
-    self->_rpFrameRecvUs = rp_clock_ontime_recv(&self->_rpClock, du->receiveTimeUs, du->presentationTimeUs);
+    self->_rpFrameRecvUs = rp_clock_typical_recv(&self->_rpClock, du->receiveTimeUs, du->presentationTimeUs);
     if (du->frameHostProcessingLatency != 0) {
-        // Zero means "not provided" or a repeated frame: keep the last value
-        self->_rpFrameHostMs = du->frameHostProcessingLatency / 10.0;
+        // Zero means "not provided" or a repeated frame: keep the last value.
+        // Averaged, to pair with the typical arrival time above.
+        double hostMs = du->frameHostProcessingLatency / 10.0;
+        self->_rpFrameHostMs = self->_rpFrameHostMs <= 0.0 ? hostMs
+                             : self->_rpFrameHostMs + 0.05 * (hostMs - self->_rpFrameHostMs);
     }
     
     // Auto-calibration: decode a copy of the frame to measure how the picture moved

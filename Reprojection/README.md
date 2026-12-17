@@ -12,9 +12,27 @@ Works with your existing Apollo (or Sunshine) host. **No changes on the PC.**
 - ✅ Hides streaming lag for **camera turning** (right stick), which is where lag feels worst.
 - ❌ Does not hide lag for shooting, jumping, menus or character movement.
 - ⚠️ The HUD moves along with the world during fast turns, and close objects can
-  wobble slightly (it's a flat 2D shift). By default the picture is zoomed 12% so
-  shifts never show black edges. Set "Edges: Black" in the menu if you'd rather
+  wobble slightly (it's a flat 2D shift). By default the picture is zoomed in
+  slightly (**auto zoom**, see below) so shifts never show black edges. Set "Edges: Black" in the menu if you'd rather
   keep the full picture, or use wide-FOV mode (below) to get the border without losing any view.
+
+## Auto zoom (on by default)
+
+How much border the shift needs depends on the game, your turn speed and your
+Wi-Fi. Auto zoom learns it per game while you play. It tracks how big the
+corrections actually get and keeps the zoom just big enough for 95% of them,
+plus 10%:
+
+- It **zooms in within seconds** when play or Wi-Fi gets rougher, and **zooms back
+  out slowly** (over about a minute) when things calm down.
+- The zoom **only changes while the camera is still**, as a slow glide, so the
+  picture never "breathes" in the middle of a turn.
+- The learned zoom is saved per game, so the next session starts from it.
+- Range: 2–15% border (zoom 1.04x–1.30x).
+
+**Manual option:** in the menu, select **Max shift** and press **A** to switch
+between AUTO and manual. Pressing left/right also switches to manual, starting
+from the current value. Y resets it to auto.
 
 ## Wide-FOV mode (bigger corrections, no lost view)
 
@@ -71,17 +89,36 @@ or the PC client later.
 
 All of these run on every push, and CI fails if anything regresses.
 
-Simulated camera-lag error removed with the shipped settings (default 6% max shift):
+- `Reprojection/tests/sim_session.c`: a full **5-minute play session**. It starts
+  untuned, auto-calibrates at 5–17 s, plays calm on good Wi-Fi, then mixed play
+  as Wi-Fi gets busy, then intense fighting. The PC and phone clocks drift apart
+  the whole time. It checks that auto zoom never changes during a turn, beats a
+  fixed zoom of the same average size, and that lag hiding doesn't degrade
+  over time.
 
-| Scenario | Removed |
+"Camera lag hidden" is measured against an instant response from the game
+(no streaming lag and no game lag).
+
+**5-minute session, all defaults (auto-calibrate + auto zoom):**
+
+| Phase | Lag hidden | Auto zoom chose |
+|---|---|---|
+| Calm, good Wi-Fi | ~95% | 1.08–1.10x |
+| Mixed play, Wi-Fi turns busy (first 30 s) | ~77% | 1.19x |
+| Mixed play, busy Wi-Fi (after adapting) | ~92% | 1.29x |
+| Intense fighting, good Wi-Fi | ~96% | 1.24–1.30x |
+| **Whole session** | **~90%** (fixed 6% zoom: ~70%) | avg 1.21x |
+
+**Fixed 6% border (manual), 2-minute tests:**
+
+| Scenario | Lag hidden |
 |---|---|
-| Home Wi-Fi, 60 fps stream, 120 Hz screen | ~83% |
-| Home Wi-Fi, 120 fps stream | ~80% |
-| Busy Wi-Fi (jitter + spikes) | ~75% |
-| Over the internet (20 ms each way) | ~60%, or ~84% with a 12% border (wide-FOV mode) |
-| Turn speed calibrated 10% off | ~82% |
-| Turn speed calibrated 30% off | ~77% |
-| **Auto-calibrated from 12 s of looking around** | **same as perfect settings** |
+| Home Wi-Fi, 60 fps stream, 120 Hz screen | ~86% |
+| Home Wi-Fi, 120 fps stream | ~91% |
+| Busy Wi-Fi (jitter + spikes) | ~72% |
+| Over the internet (20 ms each way) | ~57%, or ~82% with a 12% border |
+| Turn speed calibrated 30% off | ~81% |
+| Auto-calibrated from 12 s of looking around | same as perfect settings |
 
 Most of what's left comes from very fast flicks that exceed the max-shift limit,
 and from the game itself only updating at its frame rate.
@@ -122,7 +159,7 @@ Settings are saved **per game**, using the app name Apollo reports.
 | Response curve | 1.5 | 1 = linear, 2 = quadratic, etc. |
 | Invert Y | OFF | Match the game's setting |
 | Latency offset | +0 ms | Fine-tunes the window (adds the game's own input lag) |
-| Max shift | 6% | Largest correction allowed, per side (raise it, or use wide FOV, for streaming over the internet) |
+| Max shift | AUTO | Largest correction per side. AUTO learns it per game (auto zoom); A switches to manual |
 | Edges | Zoom | Zoom to hide edges, or show black edges |
 | Wide FOV | OFF | Uses extra picture from a wider in-game FOV as the border (see below) |
 | Debug stats | OFF | Shows RTT, encode time, window and correction live |

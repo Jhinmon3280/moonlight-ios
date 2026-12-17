@@ -64,6 +64,7 @@ typedef struct {
     float marginPct;        // max correction, % of screen per side
     int   edgeZoom;         // 1 = zoom in to hide edges, 0 = black edges
     int   showDebug;        // 0/1 on-screen stats
+    int   autoMargin;       // 1 = learn marginPct from how big corrections get (auto zoom)
     float viewFovDeg;       // Wide-FOV mode: 0 = off. Otherwise the game is set to
                             // hfovDeg (wider) and we crop back to this view FOV,
                             // using the real extra picture as the shift border.
@@ -82,6 +83,7 @@ static inline void rp_config_defaults(RpConfig* c)
     c->marginPct = 6.0f;
     c->edgeZoom = 1;
     c->showDebug = 0;
+    c->autoMargin = 1;
     c->viewFovDeg = 0.0f;
 }
 
@@ -111,6 +113,7 @@ static inline void rp_config_sanitize(RpConfig* c)
     c->marginPct = rp_clampf(c->marginPct, 1.0f, 20.0f);
     c->edgeZoom = c->edgeZoom ? 1 : 0;
     c->showDebug = c->showDebug ? 1 : 0;
+    c->autoMargin = c->autoMargin ? 1 : 0;
     if (!(c->viewFovDeg >= 30.0f) || c->viewFovDeg >= c->hfovDeg) {
         c->viewFovDeg = 0.0f;   // off (also catches NaN)
     }
@@ -258,9 +261,9 @@ static inline void rp_integrate(const RpHistory* h, const RpConfig* c,
 // Latency window: how much of the most recent input is missing from the
 // frame being displayed.
 //   displayUs   - when this vsync will hit the screen (client clock)
-//   frameRecvUs - when the first packet of the displayed frame arrived
-//   rttMs       - network round trip (input up + video down)
-//   hostMs      - host capture->encode latency reported by Sunshine/Apollo
+//   frameRecvUs - typical arrival time of the displayed frame (rp_clock_typical_recv)
+//   rttMs       - network round trip (input up + video down), averaged
+//   hostMs      - host capture->encode latency reported by Sunshine/Apollo, averaged
 // ---------------------------------------------------------------------------
 static inline double rp_window_ms(uint64_t displayUs, uint64_t frameRecvUs,
                                   double rttMs, double hostMs, double offsetMs)
@@ -280,15 +283,24 @@ static inline double rp_window_ms(uint64_t displayUs, uint64_t frameRecvUs,
 // Using that instead of the real arrival time keeps late frames correctly aged.
 // A two-bucket sliding minimum tracks clock drift; big jumps (stream restart,
 // 32-bit RTP timestamp wrap) reset it.
+//
+// The network RTT we add later is an *average*, so the frame's reference time
+// must be its *typical* arrival, not its earliest possible one, or jitter gets
+// counted twice. We therefore also track the average excess over the minimum
+// (spikes clipped so a bad moment doesn't skew it): typical = earliest + excess.
 // ---------------------------------------------------------------------------
 #define RP_CLOCK_BUCKET_US 1000000LL
 #define RP_CLOCK_RESET_US  1000000LL
+
+#define RP_CLOCK_EXCESS_CLIP_US 10000.0   // ignore the part of a spike beyond 10 ms
+#define RP_CLOCK_EXCESS_ALPHA 0.02         // ~1 s average at 60 fps
 
 typedef struct {
     int     valid;
     int64_t curMin;      // min delta in the current bucket
     int64_t prevMin;     // min delta in the previous bucket
     uint64_t bucketStartUs;
+    double  excessUs;    // average (recv - pts) above the minimum
 } RpClockSync;
 
 static inline void rp_clock_reset(RpClockSync* s)
@@ -310,6 +322,7 @@ static inline void rp_clock_update(RpClockSync* s, uint64_t recvUs, uint64_t pts
         s->curMin = d;
         s->prevMin = d;
         s->bucketStartUs = recvUs;
+        s->excessUs = 0.0;
         return;
     }
     if (recvUs - s->bucketStartUs >= (uint64_t)RP_CLOCK_BUCKET_US) {
@@ -320,16 +333,32 @@ static inline void rp_clock_update(RpClockSync* s, uint64_t recvUs, uint64_t pts
     else if (d < s->curMin) {
         s->curMin = d;
     }
+    int64_t best = s->curMin < s->prevMin ? s->curMin : s->prevMin;
+    double ex = (double)(d - best);
+    if (ex > RP_CLOCK_EXCESS_CLIP_US) ex = RP_CLOCK_EXCESS_CLIP_US;
+    s->excessUs += RP_CLOCK_EXCESS_ALPHA * (ex - s->excessUs);
 }
 
 // Arrival time the frame would have had with no jitter (never later than recvUs).
-// Call rp_clock_update() for the frame first.
+// Call rp_clock_update() for the frame first. Mostly useful for tests; the
+// reprojection window uses rp_clock_typical_recv().
 static inline uint64_t rp_clock_ontime_recv(const RpClockSync* s, uint64_t recvUs, uint64_t ptsUs)
 {
     if (!s->valid) return recvUs;
     int64_t best = s->curMin < s->prevMin ? s->curMin : s->prevMin;
     int64_t est = (int64_t)ptsUs + best;
     if (est > (int64_t)recvUs) return recvUs;
+    if (est < 0) return 0;
+    return (uint64_t)est;
+}
+
+// Arrival time the frame would have had with *typical* network/host delay.
+// Pair it with an average RTT and average host latency. Call rp_clock_update() first.
+static inline uint64_t rp_clock_typical_recv(const RpClockSync* s, uint64_t recvUs, uint64_t ptsUs)
+{
+    if (!s->valid) return recvUs;
+    int64_t best = s->curMin < s->prevMin ? s->curMin : s->prevMin;
+    int64_t est = (int64_t)ptsUs + best + (int64_t)(s->excessUs + 0.5);
     if (est < 0) return 0;
     return (uint64_t)est;
 }
@@ -377,6 +406,133 @@ static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg,
     t.dx = rp_clampd(dx, -maxX, maxX);
     t.dy = rp_clampd(dy, -maxY, maxY);
     return t;
+}
+
+// ---------------------------------------------------------------------------
+// Auto zoom: learn the max shift (and so the zoom) each game actually needs.
+//
+// Every refresh we note how big a border the current correction would need
+// (unclamped). Two decaying histograms of camera motion, one remembering about
+// the last minute and one the last 10 seconds, each give a 95th percentile; the
+// target is the larger of the two plus 10%. So the zoom grows quickly when play
+// or Wi-Fi gets rougher, and shrinks back slowly. The zoom only changes while
+// the camera is still, gliding slowly, so the picture never "breathes" during
+// a turn.
+// ---------------------------------------------------------------------------
+#define RP_AZ_BINS 64
+#define RP_AZ_BIN_PCT 0.25f          // bins cover 0..16%
+#define RP_AZ_MIN_PCT 2.0f
+#define RP_AZ_MAX_PCT 15.0f
+#define RP_AZ_TAU_S 60.0             // long memory (seconds)
+#define RP_AZ_TAU_FAST_S 10.0        // short memory: reacts to rougher play/Wi-Fi
+#define RP_AZ_MIN_MOTION_S 3.0       // need this much turning before adjusting
+#define RP_AZ_CALM_S 0.3             // camera still this long before changing zoom
+#define RP_AZ_RATE_PCT_S 4.0f        // glide speed (margin %/s; zoom changes 2x this)
+#define RP_AZ_HYSTERESIS_PCT 0.75f
+
+typedef struct {
+    float bins[RP_AZ_BINS];
+    double total;      // seconds of motion (decayed, long memory)
+    float fastBins[RP_AZ_BINS];
+    double fastTotal;  // short memory
+    double calmS;      // how long the camera has been still
+    int moving;        // currently gliding toward the target
+} RpAutoZoom;
+
+static inline void rp_az_reset(RpAutoZoom* az)
+{
+    memset(az, 0, sizeof(*az));
+}
+
+// Border (fraction of the screen size, per side) that a correction of
+// yaw/pitch would need to stay fully inside the picture.
+static inline double rp_needed_margin(const RpConfig* c, double yawDeg, double pitchDeg)
+{
+    double t = tan(c->hfovDeg * RP_PI / 360.0);
+    // Shift as a fraction of width at scale 1: 0.5 * tan(angle) / tan(hfov/2)
+    double ax = 0.5 * fabs(tan(yawDeg * RP_PI / 180.0)) / t;
+    double ay = 0.5 * fabs(tan(pitchDeg * RP_PI / 180.0)) / t;   // in widths
+    // A vertical shift uses the border at the top/bottom, which is margin * height.
+    // We don't know the aspect here, so assume 16:9 (the border scales with height).
+    ay = ay * (16.0 / 9.0);
+    double a = ax > ay ? ax : ay;
+    if (!c->edgeZoom) return a;          // black edges: no zoom feedback
+    if (a >= 0.45) return 1.0;
+    // Zoom s = 1 + 2m also scales the shift: need s*a <= m  ->  m >= a / (1 - 2a)
+    return a / (1.0 - 2.0 * a);
+}
+
+static inline float rp_az_p95(const float* bins, double total)
+{
+    double need = 0.95 * total, cum = 0.0;
+    int i;
+    for (i = 0; i < RP_AZ_BINS; i++) {
+        cum += bins[i];
+        if (cum >= need) break;
+    }
+    if (i >= RP_AZ_BINS) i = RP_AZ_BINS - 1;
+    return (i + 1) * RP_AZ_BIN_PCT;
+}
+
+// Target in percent (larger of long- and short-memory 95th percentiles, +10%),
+// or -1 if not enough motion seen yet
+static inline float rp_az_target(const RpAutoZoom* az)
+{
+    if (az->total < RP_AZ_MIN_MOTION_S) return -1.0f;
+    float pct = rp_az_p95(az->bins, az->total);
+    if (az->fastTotal >= RP_AZ_MIN_MOTION_S) {
+        float fast = rp_az_p95(az->fastBins, az->fastTotal);
+        if (fast > pct) pct = fast;
+    }
+    return rp_clampf(pct * 1.1f, RP_AZ_MIN_PCT, RP_AZ_MAX_PCT);
+}
+
+enum { RP_AZ_NONE = 0, RP_AZ_CHANGED, RP_AZ_SETTLED };
+
+// Call every refresh with the correction being applied and the time since the
+// last call. Updates c->marginPct when auto zoom is on. Returns RP_AZ_*.
+static inline int rp_az_step(RpAutoZoom* az, RpConfig* c, double yawDeg, double pitchDeg, double dtS)
+{
+    if (!c->autoMargin || rp_wide_fov_active(c) || !(dtS > 0.0)) return RP_AZ_NONE;
+    if (dtS > 0.1) dtS = 0.1;
+
+    double decay = exp(-dtS / RP_AZ_TAU_S);
+    double fastDecay = exp(-dtS / RP_AZ_TAU_FAST_S);
+    for (int i = 0; i < RP_AZ_BINS; i++) {
+        az->bins[i] *= (float)decay;
+        az->fastBins[i] *= (float)fastDecay;
+    }
+    az->total *= decay;
+    az->fastTotal *= fastDecay;
+
+    double need = rp_needed_margin(c, yawDeg, pitchDeg);
+    if (need > 0.002) {
+        int bin = (int)(need * 100.0 / RP_AZ_BIN_PCT);
+        if (bin >= RP_AZ_BINS) bin = RP_AZ_BINS - 1;
+        az->bins[bin] += (float)dtS;
+        az->total += dtS;
+        az->fastBins[bin] += (float)dtS;
+        az->fastTotal += dtS;
+        az->calmS = 0.0;
+    }
+    else {
+        az->calmS += dtS;
+    }
+
+    float target = rp_az_target(az);
+    if (target < 0.0f || az->calmS < RP_AZ_CALM_S) return RP_AZ_NONE;
+
+    float diff = target - c->marginPct;
+    if (!az->moving && fabsf(diff) < RP_AZ_HYSTERESIS_PCT) return RP_AZ_NONE;
+    az->moving = 1;
+    float step = (float)(RP_AZ_RATE_PCT_S * dtS);
+    if (fabsf(diff) <= step) {
+        c->marginPct = target;
+        az->moving = 0;
+        return RP_AZ_SETTLED;
+    }
+    c->marginPct += diff > 0 ? step : -step;
+    return RP_AZ_CHANGED;
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +587,11 @@ static inline void rp_menu_adjust(RpConfig* c, int item, int dir, int big)
     case RP_ITEM_CURVE:    c->curveExp += dir * 0.1f * mul; break;
     case RP_ITEM_INVERT:   c->invertY = !c->invertY; break;
     case RP_ITEM_OFFSET:   c->latencyOffsetMs += dir * 2.0f * mul; break;
-    case RP_ITEM_MARGIN:   c->marginPct += dir * 1.0f * (big ? 5.0f : 1.0f); break;
+    case RP_ITEM_MARGIN:
+        // Adjusting by hand switches to manual, starting from the current value
+        c->autoMargin = 0;
+        c->marginPct = roundf(c->marginPct) + dir * 1.0f * (big ? 5.0f : 1.0f);
+        break;
     case RP_ITEM_EDGE:     c->edgeZoom = !c->edgeZoom; break;
     case RP_ITEM_VIEWFOV:
         if (c->viewFovDeg <= 0.0f) {
@@ -465,7 +625,7 @@ static inline void rp_menu_reset_item(RpConfig* c, int item)
     case RP_ITEM_CURVE:    c->curveExp = d.curveExp; break;
     case RP_ITEM_INVERT:   c->invertY = d.invertY; break;
     case RP_ITEM_OFFSET:   c->latencyOffsetMs = d.latencyOffsetMs; break;
-    case RP_ITEM_MARGIN:   c->marginPct = d.marginPct; break;
+    case RP_ITEM_MARGIN:   c->marginPct = d.marginPct; c->autoMargin = d.autoMargin; break;
     case RP_ITEM_EDGE:     c->edgeZoom = d.edgeZoom; break;
     case RP_ITEM_VIEWFOV:  c->viewFovDeg = d.viewFovDeg; break;
     case RP_ITEM_DEBUG:    c->showDebug = d.showDebug; break;
@@ -515,7 +675,10 @@ static inline int rp_menu_on_input(RpMenu* m, RpConfig* c, int flags)
     if (pressed & RP_BTN_LEFT)  rp_menu_adjust(c, m->item, -1, 0);
     if (pressed & RP_BTN_RB)    rp_menu_adjust(c, m->item, +1, 1);
     if (pressed & RP_BTN_LB)    rp_menu_adjust(c, m->item, -1, 1);
-    if (pressed & RP_BTN_A)     rp_menu_adjust(c, m->item, +1, 0);
+    if (pressed & RP_BTN_A) {
+        if (m->item == RP_ITEM_MARGIN) c->autoMargin = !c->autoMargin;   // A: Auto <-> manual
+        else rp_menu_adjust(c, m->item, +1, 0);
+    }
     if (pressed & RP_BTN_Y)     rp_menu_reset_item(c, m->item);
     return RP_ACT_SKIP;
 }
@@ -536,7 +699,8 @@ static inline void rp_item_text(const RpConfig* c, int item, char* buf, size_t n
             RpTransform t = rp_compute_transform(c, 0.0, 0.0, 1.0, 1.0);
             snprintf(buf, n, "Max shift: %.0f%% (from wide FOV)", (t.scale - 1.0) * 50.0);
         }
-        else snprintf(buf, n, "Max shift: %.0f%%", c->marginPct);
+        else if (c->autoMargin) snprintf(buf, n, "Max shift: AUTO (now %.1f%%)  A: manual", c->marginPct);
+        else snprintf(buf, n, "Max shift: %.0f%%  A: auto", c->marginPct);
         break;
     case RP_ITEM_EDGE:     snprintf(buf, n, "Edges: %s%s", c->edgeZoom ? "Zoom" : "Black",
                                     rp_wide_fov_active(c) ? " (using wide FOV)" : ""); break;

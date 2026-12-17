@@ -38,6 +38,11 @@ jobs:
           gcc -std=gnu99 -O2 -Wall -Wextra -Werror -o rp_sim Reprojection/tests/sim_latency.c -lm
           ./rp_sim
 
+      - name: 5-minute play session (calibration, auto zoom, changing Wi-Fi, clock drift)
+        run: |
+          gcc -std=gnu99 -O2 -Wall -Wextra -Werror -o rp_session Reprojection/tests/sim_session.c -lm
+          ./rp_session
+
   ipa:
     name: Build unsigned IPA
     needs: core-tests

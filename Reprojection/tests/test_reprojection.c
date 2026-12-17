@@ -389,6 +389,40 @@ static void test_auto_zoom(void)
     rp_menu_on_input(&m, &c, RP_BTN_Y); rp_menu_on_input(&m, &c, 0);
     CHECK(c.autoMargin == 1);
     NEAR(c.marginPct, 6.0, 1e-6);
+
+    // HUD limit caps auto zoom (down to nothing at the edge) and shows in the menu
+    {
+        RpConfig h = c;
+        h.hudMaxPct = 4.5f;
+        NEAR(rp_az_max_pct(&h), 4.5, 1e-6);
+        rp_item_text(&h, RP_ITEM_MARGIN, line, sizeof(line));
+        CHECK(strstr(line, "HUD limit 4.5%") != NULL);
+        h.hudMaxPct = 0.5f;
+        NEAR(rp_az_max_pct(&h), 0.5, 1e-6);
+        static RpAutoZoom az4;
+        rp_az_reset(&az4);
+        h.marginPct = 0.5f;
+        for (int i = 0; i < 120 * 20; i++) rp_az_step(&az4, &h, (i % 240) < 120 ? 6.0 : 0.0, 0.0, dt);
+        CHECK(h.marginPct <= 0.5f + 1e-6);
+        h.hudMaxPct = 0.0f;
+        NEAR(rp_az_max_pct(&h), RP_AZ_MAX_PCT, 1e-6);
+    }
+
+    // Free space beside the video: horizontal shifts can use it without zoom
+    {
+        RpConfig f = c;
+        f.autoMargin = 0; f.marginPct = 2.0f; f.edgeZoom = 1;
+        RpTransform t0 = rp_compute_transform_ex(&f, -20.0, 0.0, 1000.0, 562.5, 0.0, 0.0);
+        RpTransform t1 = rp_compute_transform_ex(&f, -20.0, 0.0, 1000.0, 562.5, 0.10, 0.0);
+        NEAR(t0.dx, 20.0, 1e-6);                 // clamped to 2% of 1000
+        NEAR(t1.dx, 120.0, 1e-6);                // 2% + 10% free
+        NEAR(t1.scale, t0.scale, 1e-9);          // no extra zoom
+        // And auto zoom needs less border when there's free space
+        double a1 = rp_needed_margin_ex(&f, 5.0, 0.0, 0.0, 0.0);
+        double a2 = rp_needed_margin_ex(&f, 5.0, 0.0, 0.03, 0.0);
+        CHECK(a2 < a1);
+        NEAR(rp_needed_margin_ex(&f, 5.0, 0.0, 0.2, 0.0), 0.0, 1e-12);   // fully covered
+    }
 }
 
 static void test_sanitize(void)

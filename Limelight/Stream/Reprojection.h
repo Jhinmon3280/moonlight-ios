@@ -65,6 +65,8 @@ typedef struct {
     int   edgeZoom;         // 1 = zoom in to hide edges, 0 = black edges
     int   showDebug;        // 0/1 on-screen stats
     int   autoMargin;       // 1 = learn marginPct from how big corrections get (auto zoom)
+    float hudMaxPct;        // largest border that keeps the detected HUD on screen (0 = no limit known)
+    float baseFovDeg;       // FOV first detected for this game (what the player normally sees)
     float viewFovDeg;       // Wide-FOV mode: 0 = off. Otherwise the game is set to
                             // hfovDeg (wider) and we crop back to this view FOV,
                             // using the real extra picture as the shift border.
@@ -84,6 +86,8 @@ static inline void rp_config_defaults(RpConfig* c)
     c->edgeZoom = 1;
     c->showDebug = 0;
     c->autoMargin = 1;
+    c->hudMaxPct = 0.0f;
+    c->baseFovDeg = 0.0f;
     c->viewFovDeg = 0.0f;
 }
 
@@ -110,10 +114,13 @@ static inline void rp_config_sanitize(RpConfig* c)
     c->curveExp = rp_clampf(c->curveExp, 0.5f, 4.0f);
     c->invertY = c->invertY ? 1 : 0;
     c->latencyOffsetMs = rp_clampf(c->latencyOffsetMs, -100.0f, 200.0f);
-    c->marginPct = rp_clampf(c->marginPct, 1.0f, 20.0f);
+    c->marginPct = rp_clampf(c->marginPct, 0.0f, 20.0f);
     c->edgeZoom = c->edgeZoom ? 1 : 0;
     c->showDebug = c->showDebug ? 1 : 0;
     c->autoMargin = c->autoMargin ? 1 : 0;
+    if (!(c->hudMaxPct > 0.0f)) c->hudMaxPct = 0.0f;
+    if (c->hudMaxPct > 20.0f) c->hudMaxPct = 20.0f;
+    if (!(c->baseFovDeg >= 30.0f && c->baseFovDeg <= 150.0f)) c->baseFovDeg = 0.0f;
     if (!(c->viewFovDeg >= 30.0f) || c->viewFovDeg >= c->hfovDeg) {
         c->viewFovDeg = 0.0f;   // off (also catches NaN)
     }
@@ -372,8 +379,11 @@ typedef struct {
     double scale;
 } RpTransform;
 
-static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg, double pitchDeg,
-                                               double w, double h)
+// freeX/freeY: empty screen space beside/above the video (e.g. black bars when
+// the stream is narrower than the screen), as a fraction of the video's width/
+// height per side. The picture can slide into that space without any zoom.
+static inline RpTransform rp_compute_transform_ex(const RpConfig* c, double yawDeg, double pitchDeg,
+                                                  double w, double h, double freeX, double freeY)
 {
     RpTransform t;
     double halfFov = c->hfovDeg * RP_PI / 360.0;
@@ -401,11 +411,20 @@ static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg,
     double dy = f * tan(pitchDeg * RP_PI / 180.0);
 
     // Never shift past the hidden border (in screen points: margin of the layer)
-    double maxX = margin * w;
-    double maxY = margin * h;
+    // plus any free space around the video
+    if (!(freeX > 0.0)) freeX = 0.0;
+    if (!(freeY > 0.0)) freeY = 0.0;
+    double maxX = (margin + freeX) * w;
+    double maxY = (margin + freeY) * h;
     t.dx = rp_clampd(dx, -maxX, maxX);
     t.dy = rp_clampd(dy, -maxY, maxY);
     return t;
+}
+
+static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg, double pitchDeg,
+                                               double w, double h)
+{
+    return rp_compute_transform_ex(c, yawDeg, pitchDeg, w, h, 0.0, 0.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +450,7 @@ static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg,
 #define RP_AZ_HYSTERESIS_PCT 0.75f
 
 typedef struct {
+    double freeX, freeY;  // free space around the video (set by the glue each frame)
     float bins[RP_AZ_BINS];
     double total;      // seconds of motion (decayed, long memory)
     float fastBins[RP_AZ_BINS];
@@ -444,9 +464,11 @@ static inline void rp_az_reset(RpAutoZoom* az)
     memset(az, 0, sizeof(*az));
 }
 
-// Border (fraction of the screen size, per side) that a correction of
-// yaw/pitch would need to stay fully inside the picture.
-static inline double rp_needed_margin(const RpConfig* c, double yawDeg, double pitchDeg)
+// Border (fraction of the video size, per side) that a correction of
+// yaw/pitch would need to stay fully inside the picture, given free space
+// beside (freeX) and above/below (freeY) the video.
+static inline double rp_needed_margin_ex(const RpConfig* c, double yawDeg, double pitchDeg,
+                                         double freeX, double freeY)
 {
     double t = tan(c->hfovDeg * RP_PI / 360.0);
     // Shift as a fraction of width at scale 1: 0.5 * tan(angle) / tan(hfov/2)
@@ -455,11 +477,36 @@ static inline double rp_needed_margin(const RpConfig* c, double yawDeg, double p
     // A vertical shift uses the border at the top/bottom, which is margin * height.
     // We don't know the aspect here, so assume 16:9 (the border scales with height).
     ay = ay * (16.0 / 9.0);
-    double a = ax > ay ? ax : ay;
-    if (!c->edgeZoom) return a;          // black edges: no zoom feedback
-    if (a >= 0.45) return 1.0;
-    // Zoom s = 1 + 2m also scales the shift: need s*a <= m  ->  m >= a / (1 - 2a)
-    return a / (1.0 - 2.0 * a);
+    if (!(freeX > 0.0)) freeX = 0.0;
+    if (!(freeY > 0.0)) freeY = 0.0;
+    double mx, my;
+    if (!c->edgeZoom) {                  // black edges: no zoom feedback
+        mx = ax - freeX;
+        my = ay - freeY;
+    }
+    else {
+        if (ax >= 0.45 || ay >= 0.45) return 1.0;
+        // Zoom s = 1 + 2m also scales the shift: need s*a <= m + free
+        //   ->  m >= (a - free) / (1 - 2a)
+        mx = (ax - freeX) / (1.0 - 2.0 * ax);
+        my = (ay - freeY) / (1.0 - 2.0 * ay);
+    }
+    double m = mx > my ? mx : my;
+    return m > 0.0 ? m : 0.0;
+}
+
+static inline double rp_needed_margin(const RpConfig* c, double yawDeg, double pitchDeg)
+{
+    return rp_needed_margin_ex(c, yawDeg, pitchDeg, 0.0, 0.0);
+}
+
+// Largest border auto zoom may use: 15%, or less if that would cut off the HUD
+// (down to nothing if the HUD touches the screen edge)
+static inline float rp_az_max_pct(const RpConfig* c)
+{
+    float mx = RP_AZ_MAX_PCT;
+    if (c->hudMaxPct > 0.0f && c->hudMaxPct < mx) mx = c->hudMaxPct;
+    return mx;
 }
 
 static inline float rp_az_p95(const float* bins, double total)
@@ -475,8 +522,8 @@ static inline float rp_az_p95(const float* bins, double total)
 }
 
 // Target in percent (larger of long- and short-memory 95th percentiles, +10%),
-// or -1 if not enough motion seen yet
-static inline float rp_az_target(const RpAutoZoom* az)
+// within [2%, rp_az_max_pct], or -1 if not enough motion seen yet
+static inline float rp_az_target_capped(const RpAutoZoom* az, float maxPct)
 {
     if (az->total < RP_AZ_MIN_MOTION_S) return -1.0f;
     float pct = rp_az_p95(az->bins, az->total);
@@ -484,7 +531,13 @@ static inline float rp_az_target(const RpAutoZoom* az)
         float fast = rp_az_p95(az->fastBins, az->fastTotal);
         if (fast > pct) pct = fast;
     }
-    return rp_clampf(pct * 1.1f, RP_AZ_MIN_PCT, RP_AZ_MAX_PCT);
+    float lo = RP_AZ_MIN_PCT < maxPct ? RP_AZ_MIN_PCT : maxPct;
+    return rp_clampf(pct * 1.1f, lo, maxPct);
+}
+
+static inline float rp_az_target(const RpAutoZoom* az)
+{
+    return rp_az_target_capped(az, RP_AZ_MAX_PCT);
 }
 
 enum { RP_AZ_NONE = 0, RP_AZ_CHANGED, RP_AZ_SETTLED };
@@ -505,8 +558,11 @@ static inline int rp_az_step(RpAutoZoom* az, RpConfig* c, double yawDeg, double 
     az->total *= decay;
     az->fastTotal *= fastDecay;
 
-    double need = rp_needed_margin(c, yawDeg, pitchDeg);
-    if (need > 0.002) {
+    double need = rp_needed_margin_ex(c, yawDeg, pitchDeg, az->freeX, az->freeY);
+    // Motion is judged without the free space, so a turn that the black bars
+    // fully cover still counts as motion (recorded as needing ~0 border)
+    double moving = rp_needed_margin(c, yawDeg, pitchDeg);
+    if (moving > 0.002) {
         int bin = (int)(need * 100.0 / RP_AZ_BIN_PCT);
         if (bin >= RP_AZ_BINS) bin = RP_AZ_BINS - 1;
         az->bins[bin] += (float)dtS;
@@ -519,7 +575,7 @@ static inline int rp_az_step(RpAutoZoom* az, RpConfig* c, double yawDeg, double 
         az->calmS += dtS;
     }
 
-    float target = rp_az_target(az);
+    float target = rp_az_target_capped(az, rp_az_max_pct(c));
     if (target < 0.0f || az->calmS < RP_AZ_CALM_S) return RP_AZ_NONE;
 
     float diff = target - c->marginPct;
@@ -699,6 +755,8 @@ static inline void rp_item_text(const RpConfig* c, int item, char* buf, size_t n
             RpTransform t = rp_compute_transform(c, 0.0, 0.0, 1.0, 1.0);
             snprintf(buf, n, "Max shift: %.0f%% (from wide FOV)", (t.scale - 1.0) * 50.0);
         }
+        else if (c->autoMargin && c->hudMaxPct > 0.0f)
+            snprintf(buf, n, "Max shift: AUTO (now %.1f%%, HUD limit %.1f%%)  A: manual", c->marginPct, c->hudMaxPct);
         else if (c->autoMargin) snprintf(buf, n, "Max shift: AUTO (now %.1f%%)  A: manual", c->marginPct);
         else snprintf(buf, n, "Max shift: %.0f%%  A: auto", c->marginPct);
         break;

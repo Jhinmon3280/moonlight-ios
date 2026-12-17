@@ -26,9 +26,9 @@ jobs:
             -o rp_test Reprojection/tests/test_reprojection.c -lm
           ./rp_test
 
-      - name: Auto-calibration tests (motion measurement + fitting)
+      - name: Auto-calibration tests (motion, FOV, HUD, rendered 3D end-to-end)
         run: |
-          gcc -std=gnu99 -Wall -Wextra -Werror -Wshadow -O1 \
+          gcc -std=gnu99 -Wall -Wextra -Werror -Wshadow -O2 \
             -fsanitize=address,undefined -fno-sanitize-recover=all \
             -o rp_cal Reprojection/tests/test_calib.c -lm
           ./rp_cal

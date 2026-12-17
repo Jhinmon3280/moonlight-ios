@@ -83,6 +83,9 @@ void RpBridgeLoadProfile(NSString* appName)
         RP_LOAD_INT(edgeZoom);
         RP_LOAD_INT(showDebug);
         RP_LOAD_FLOAT(viewFovDeg);
+        RP_LOAD_INT(autoMargin);
+        RP_LOAD_FLOAT(hudMaxPct);
+        RP_LOAD_FLOAT(baseFovDeg);
 #undef RP_LOAD_INT
 #undef RP_LOAD_FLOAT
     }
@@ -115,6 +118,9 @@ static void RpSaveProfile(const RpConfig* cfg, NSString* profile)
         @"edgeZoom": @(cfg->edgeZoom),
         @"showDebug": @(cfg->showDebug),
         @"viewFovDeg": @(cfg->viewFovDeg),
+        @"autoMargin": @(cfg->autoMargin),
+        @"hudMaxPct": @(cfg->hudMaxPct),
+        @"baseFovDeg": @(cfg->baseFovDeg),
     };
     [[NSUserDefaults standardUserDefaults] setObject:dict forKey:RpDefaultsKey(profile)];
 }
@@ -141,9 +147,13 @@ int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightSti
 
 // Per-session state used only on VideoToolbox's output thread
 typedef struct {
-    RpFlowProfile prev;
+    RpSmallFrame frames[2];          // working copies of the previous and current frame
+    int curIndex;
     int havePrev;
     uint64_t prevContentUs;
+    uint8_t mask[RP_SW * RP_SH];     // scratch for static-pixel detection
+    uint8_t hudSmall[RP_HUD_W * RP_HUD_H];
+    RpHudAccum hud;                  // HUD detection (read on the main thread once decoding stops)
 } RpCalDecodeCtx;
 
 enum {
@@ -188,26 +198,35 @@ static void RpCalDecodeOutput(void* decompressionOutputRefCon, void* sourceFrame
     int h = (int)CVPixelBufferGetHeightOfPlane(imageBuffer, 0);
     size_t rowBytes = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
     
-    RpFlowProfile cur;
-    double dx = 0, dy = 0, cx = -1, cy = -1;
-    if (ctx->havePrev) {
-        rp_flow_measure(&ctx->prev, luma, w, h, rowBytes, bytesPerSample, &cur, &dx, &dy, &cx, &cy);
-    }
-    else {
-        rp_flow_make_profile(luma, w, h, rowBytes, bytesPerSample, &cur);
-    }
+    RpSmallFrame* cur = &ctx->frames[ctx->curIndex];
+    RpSmallFrame* prev = &ctx->frames[ctx->curIndex ^ 1];
+    rp_small_from_luma(luma, w, h, rowBytes, bytesPerSample, cur);
     CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    if (!cur->valid) {
+        return;
+    }
     
-    if (ctx->havePrev && cur.valid && contentUs > ctx->prevContentUs) {
+    // Motion since the previous frame (static HUD/character pixels left out)
+    RpFlowResult flow;
+    memset(&flow, 0, sizeof(flow));
+    BOOL measured = NO;
+    if (ctx->havePrev && contentUs > ctx->prevContentUs) {
+        rp_flow_measure_pair(prev, cur, ctx->mask, &flow);
+        measured = YES;
+    }
+    
+    // HUD detection: detail that stays put while the picture moves
+    rp_hud_from_small(cur, ctx->hudSmall);
+    rp_hud_add(&ctx->hud, ctx->hudSmall, measured ? fabs(flow.dx) + fabs(flow.dy) : 0.0);
+    
+    if (measured) {
         pthread_mutex_lock(&s_rpLock);
-        rp_cal_add_frame(&s_rpCal, ctx->prevContentUs, contentUs, dx, dy, cx, cy);
+        rp_cal_add_flow(&s_rpCal, ctx->prevContentUs, contentUs, &flow);
         pthread_mutex_unlock(&s_rpLock);
     }
-    if (cur.valid) {
-        ctx->prev = cur;
-        ctx->havePrev = 1;
-        ctx->prevContentUs = contentUs;
-    }
+    ctx->havePrev = 1;
+    ctx->prevContentUs = contentUs;
+    ctx->curIndex ^= 1;
 }
 
 @implementation VideoDecoderRenderer {
@@ -244,6 +263,8 @@ static void RpCalDecodeOutput(void* decompressionOutputRefCon, void* sourceFrame
     RpCalDecodeCtx* _rpCalCtx;
     CFTimeInterval _rpCalResultUntil;
     NSString* _rpCalMessage;
+    double _rpLastWindowMs;          // latest latency window (for calibration's border estimate)
+    double _rpFreeX, _rpFreeY;       // empty screen space beside/above the video (fraction per side)
 }
 
 - (void)reinitializeDisplayLayer
@@ -437,6 +458,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         }
     }
     memset(_rpCalCtx, 0, sizeof(*_rpCalCtx));
+    rp_hud_reset(&_rpCalCtx->hud);
     
     VTDecompressionOutputCallbackRecord cb = { RpCalDecodeOutput, _rpCalCtx };
     // Ask for 8-bit luma; if the decoder can't convert (e.g. some HDR streams),
@@ -554,30 +576,86 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                         @"(%d frames measured)", secondsLeft, frames];
             }
             
+            // Decoding has stopped after this, so the HUD data is safe to copy
             [self calibrationTeardownSession];
+            RpHudAccum* hudCopy = NULL;
+            if (_rpCalCtx != NULL) {
+                hudCopy = malloc(sizeof(RpHudAccum));
+                if (hudCopy != NULL) {
+                    memcpy(hudCopy, &_rpCalCtx->hud, sizeof(RpHudAccum));
+                }
+            }
             if (copy == NULL) {
+                free(hudCopy);
                 [self calibrationFail:@"Auto-calibrate: out of memory." link:link];
                 return _rpCalMessage;
             }
+            pthread_mutex_lock(&s_rpLock);
+            RpConfig prevCfg = s_rpConfig;
+            pthread_mutex_unlock(&s_rpLock);
+            double windowMs = _rpLastWindowMs > 0 ? _rpLastWindowMs : 30.0;
+            double freeX = _rpFreeX, freeY = _rpFreeY;
+            
+            // For the resolution tip: the video's size on screen in pixels
+            CGFloat nativeScale = _view.window.windowScene.screen.nativeScale;
+            if (nativeScale <= 0) nativeScale = 2.0;
+            CGSize videoPx = CGSizeMake(displayLayer.bounds.size.width * nativeScale,
+                                        displayLayer.bounds.size.height * nativeScale);
+            int streamW = 0, streamH = 0;
+            if (formatDesc != NULL) {
+                CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(formatDesc);
+                streamW = dims.width;
+                streamH = dims.height;
+            }
+            
             _rpCalState = RP_CAL_FITTING;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                RpCalResult result;
-                rp_cal_fit(copy, hfovDeg, &result);
+                RpCalFullResult* result = calloc(1, sizeof(RpCalFullResult));
+                if (result != NULL) {
+                    rp_cal_full(copy, hudCopy, &prevCfg, windowMs, freeX, freeY, result);
+                }
                 free(copy);
+                free(hudCopy);
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (result.ok) {
-                        pthread_mutex_lock(&s_rpLock);
-                        rp_cal_apply(&result, &s_rpConfig);
-                        s_rpMenu.dirty = 1;   // saved on the next refresh
-                        pthread_mutex_unlock(&s_rpLock);
+                    NSString* message;
+                    if (result == NULL) {
+                        message = @"Auto-calibrate failed: out of memory.";
                     }
-                    Log(LOG_I, @"Reprojection calibration: %s", result.message);
-                    self->_rpCalMessage = [NSString stringWithUTF8String:result.message] ?: @"Auto-calibrate finished.";
-                    if (!result.ok) {
-                        self->_rpCalMessage = [@"Auto-calibrate failed: " stringByAppendingString:self->_rpCalMessage];
+                    else {
+                        RpConfig applied = prevCfg;
+                        if (result->fit.ok) {
+                            pthread_mutex_lock(&s_rpLock);
+                            rp_cal_apply_full(result, &s_rpConfig);
+                            applied = s_rpConfig;
+                            s_rpMenu.dirty = 1;   // saved on the next refresh
+                            pthread_mutex_unlock(&s_rpLock);
+                        }
+                        message = [NSString stringWithUTF8String:result->summary] ?: @"Auto-calibrate finished.";
+                        if (!result->fit.ok) {
+                            message = [@"Auto-calibrate failed: " stringByAppendingString:message];
+                        }
+                        else {
+                            // Sharpness tip: cropping enlarges the picture, so stream at
+                            // a higher resolution if the current one is below that
+                            RpTransform t = rp_compute_transform(&applied, 0.0, 0.0, 1.0, 1.0);
+                            double scale = rp_wide_fov_active(&applied) ? t.scale
+                                         : 1.0 + 2.0 * rp_az_max_pct(&applied) / 100.0;
+                            if (scale > 1.1 && streamW > 0 && videoPx.width > 0) {
+                                int needW = (int)(ceil(videoPx.width * scale / 16.0) * 16.0);
+                                int needH = (int)(ceil(videoPx.height * scale / 16.0) * 16.0);
+                                if (streamW < needW * 0.9) {
+                                    message = [message stringByAppendingFormat:
+                                               @"\nTip: for full sharpness, stream at about %dx%d (now %dx%d)",
+                                               needW, needH, streamW, streamH];
+                                }
+                            }
+                        }
+                        Log(LOG_I, @"Reprojection calibration:\n%@", message);
+                        free(result);
                     }
+                    self->_rpCalMessage = message;
                     self->_rpCalState = RP_CAL_RESULT;
-                    self->_rpCalResultUntil = CACurrentMediaTime() + 8.0;
+                    self->_rpCalResultUntil = CACurrentMediaTime() + 14.0;   // long enough to read
                 });
             });
             return @"AUTO-CALIBRATE: calculating...";
@@ -624,6 +702,14 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         rttMs = 0;
     }
     
+    // Free screen space around the video (e.g. black bars when the stream is
+    // narrower than the iPhone screen): the picture can slide into it unzoomed
+    {
+        CGSize vs = displayLayer.bounds.size, ss = _view.bounds.size;
+        _rpFreeX = (vs.width > 0 && ss.width > vs.width) ? (ss.width - vs.width) / 2.0 / vs.width : 0.0;
+        _rpFreeY = (vs.height > 0 && ss.height > vs.height) ? (ss.height - vs.height) / 2.0 / vs.height : 0.0;
+    }
+    
     RpConfig cfg;
     RpConfig saveCfg;
     memset(&saveCfg, 0, sizeof(saveCfg));
@@ -647,11 +733,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     if (cfg.enabled && !menuActive && _rpHaveFrame) {
         windowMs = rp_window_ms(displayUs, _rpFrameRecvUs, (double)rttMs, _rpFrameHostMs, cfg.latencyOffsetMs);
+        _rpLastWindowMs = windowMs;
         uint64_t windowUs = (uint64_t)(windowMs * 1000.0);
         uint64_t startUs = displayUs > windowUs ? displayUs - windowUs : 0;
         rp_integrate(&s_rpHistory, &cfg, startUs, displayUs, &yawDeg, &pitchDeg);
         
-        // Auto zoom: learn how much border this game needs; only glides while still
+        // Auto zoom: learn how much border this game needs; only glides while still.
+        // Black bars beside the video (stream narrower than the screen) count as border.
+        s_rpAutoZoom.freeX = _rpFreeX;
+        s_rpAutoZoom.freeY = _rpFreeY;
         double dt = s_rpAutoZoomLast > 0 ? link.timestamp - s_rpAutoZoomLast : 0.0;
         if (dt > 0.0 && rp_az_step(&s_rpAutoZoom, &s_rpConfig, yawDeg, pitchDeg, dt) != RP_AZ_NONE) {
             cfg.marginPct = s_rpConfig.marginPct;
@@ -687,7 +777,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     RpTransform t = { 0.0, 0.0, 1.0 };
     if (cfg.enabled && !menuActive) {
         CGSize size = displayLayer.bounds.size;
-        t = rp_compute_transform(&cfg, yawDeg, pitchDeg, size.width, size.height);
+        t = rp_compute_transform_ex(&cfg, yawDeg, pitchDeg, size.width, size.height, _rpFreeX, _rpFreeY);
         xform = CGAffineTransformMake(t.scale, 0, 0, t.scale, t.dx, t.dy);
     }
     s_rpDisplayScale = xform.a;

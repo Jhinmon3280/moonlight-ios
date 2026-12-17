@@ -13,7 +13,24 @@ Works with your existing Apollo (or Sunshine) host. **No changes on the PC.**
 - ❌ Does not hide lag for shooting, jumping, menus or character movement.
 - ⚠️ The HUD moves along with the world during fast turns, and close objects can
   wobble slightly (it's a flat 2D shift). By default the picture is zoomed 12% so
-  shifts never show black edges. Set "Edges: Black" in the menu if you'd rather keep the full picture.
+  shifts never show black edges. Set "Edges: Black" in the menu if you'd rather
+  keep the full picture, or use wide-FOV mode (below) to get the border without losing any view.
+
+## Wide-FOV mode (bigger corrections, no lost view)
+
+Zoom mode crops 6% off each side to make room for shifting. Wide-FOV mode
+replaces that crop with real picture:
+
+1. Raise the game's own FOV by about 10 degrees, for example from 90 to 100.
+2. In the menu, set **Game FOV** to the new value (100). Then turn on **Wide FOV**,
+   which starts at 10 degrees less than Game FOV (90).
+3. The phone crops back to 90, so the screen looks the same as before. The extra
+   5 degrees on each side is real picture that the shift can move into, about a 9.6%
+   border instead of 6%. That's especially useful over the internet.
+
+For full sharpness, stream at a resolution about 20% higher. The crop otherwise
+enlarges the picture slightly, like zoom mode does. Apollo needs no changes for
+this.
 
 ## How it works
 
@@ -38,24 +55,33 @@ or the PC client later.
 
 ## Testing
 
-- `Reprojection/tests/test_reprojection.c`: unit tests (120 checks), including
+- `Reprojection/tests/test_reprojection.c`: unit tests (140 checks), including
   an exact end-to-end check that the reprojected camera matches the zero-latency camera.
 - `Reprojection/tests/sim_latency.c`: a stream simulator. It models a player's
   stick (flicks, turns, tracking), a 60/120 fps game with its own input lag, Wi-Fi
   jitter and spikes, encode/decode time and a 120 Hz screen. It then measures the
-  camera angle you see against the angle you'd see playing on the PC. Both run on
-  every push, and CI fails if lag hiding gets worse.
+  camera angle you see against the angle you'd see playing on the PC. It also
+  runs a full auto-calibration from the simulated video and checks that the
+  result performs as well as perfect settings.
+- `Reprojection/tests/test_calib.c`: auto-calibration tests (86 checks). Motion
+  measurement is checked on rendered test images with HUD overlays, diagonal
+  textures and 8/10-bit frames (accurate to ~0.15 px on a 640 px frame). The fit
+  is checked to recover hidden turn speeds, curve, deadzone, inverted Y and
+  latency. It's also checked to reject noise and too little motion.
+
+All of these run on every push, and CI fails if anything regresses.
 
 Simulated camera-lag error removed with the shipped settings (default 6% max shift):
 
 | Scenario | Removed |
 |---|---|
-| Home Wi-Fi, 60 fps stream, 120 Hz screen | ~85% |
+| Home Wi-Fi, 60 fps stream, 120 Hz screen | ~83% |
 | Home Wi-Fi, 120 fps stream | ~80% |
-| Busy Wi-Fi (jitter + spikes) | ~79% |
-| Over the internet (20 ms each way) | ~64%, or ~90% with max shift 12% |
-| Turn speed calibrated 10% off | ~83% |
-| Turn speed calibrated 30% off | ~76% |
+| Busy Wi-Fi (jitter + spikes) | ~75% |
+| Over the internet (20 ms each way) | ~60%, or ~84% with a 12% border (wide-FOV mode) |
+| Turn speed calibrated 10% off | ~82% |
+| Turn speed calibrated 30% off | ~77% |
+| **Auto-calibrated from 12 s of looking around** | **same as perfect settings** |
 
 Most of what's left comes from very fast flicks that exceed the max-shift limit,
 and from the game itself only updating at its frame rate.
@@ -96,14 +122,34 @@ Settings are saved **per game**, using the app name Apollo reports.
 | Response curve | 1.5 | 1 = linear, 2 = quadratic, etc. |
 | Invert Y | OFF | Match the game's setting |
 | Latency offset | +0 ms | Fine-tunes the window (adds the game's own input lag) |
-| Max shift | 6% | Largest correction allowed, per side (raise it for streaming over the internet) |
+| Max shift | 6% | Largest correction allowed, per side (raise it, or use wide FOV, for streaming over the internet) |
 | Edges | Zoom | Zoom to hide edges, or show black edges |
+| Wide FOV | OFF | Uses extra picture from a wider in-game FOV as the border (see below) |
 | Debug stats | OFF | Shows RTT, encode time, window and correction live |
+| Auto-calibrate | — | Press A, then look around for 12 s. Sets everything above it for you |
 
-## Calibrating a game (about 5 minutes)
+## Calibrating a game
 
-Do this once per game. Each stream starts with a 4-second reminder of the
-L3+R3 shortcut. Turn on **Debug stats** first.
+### Automatic (recommended, about 15 seconds)
+
+1. Set **Game FOV** to the game's horizontal FOV (see the conversion in step 2 below).
+2. Stand somewhere with lots of detail (not a blank wall or the sky).
+3. Open the menu (L3+R3), select **Auto-calibrate** and press **A**.
+4. For 12 seconds, **only turn the camera** with the right stick. Go left and right
+   and up and down, slow and fast, with some stops. Don't walk or strafe.
+5. The result appears on screen and is saved for this game. Repeat it if the message
+   says the fit was too weak.
+
+How it works: during those 12 seconds the phone also runs a second hardware
+decoder on the stream and measures how far the picture actually moves between
+frames. It then finds the turn speed, curve, deadzone, Y inversion and latency
+offset that best explain that motion from your stick input. Only Game FOV is
+needed up front, because turn speed and FOV trade off against each other.
+
+### Manual (about 5 minutes)
+
+Each stream starts with a 4-second reminder of the L3+R3 shortcut. Turn on
+**Debug stats** first.
 
 1. **In the game:** turn off camera acceleration and motion blur if the game has
    those options. Stream at **120 fps** if you can, since reprojection updates once per stream frame.
@@ -124,6 +170,7 @@ L3+R3 shortcut. Turn on **Debug stats** first.
 ## Files changed vs upstream Moonlight
 
 - `Limelight/Stream/Reprojection.h` — new, portable core (math + settings menu)
+- `Limelight/Stream/ReprojectionCalib.h` — new, portable auto-calibration (motion measurement + fit)
 - `Limelight/Stream/ReprojectionBridge.h` — new, glue API
 - `Limelight/Stream/VideoDecoderRenderer.m` — per-refresh shift, overlay, profile storage
 - `Limelight/Input/ControllerSupport.m` — feeds stick input, menu input gating
@@ -131,6 +178,7 @@ L3+R3 shortcut. Turn on **Debug stats** first.
 - `Limelight/Limelight-Info.plist` — app name "Moonlight RP"
 - `.github/workflows/build-ipa.yml` — tests + unsigned IPA build (replaces upstream CI)
 - `Reprojection/tests/test_reprojection.c` — unit tests
+- `Reprojection/tests/test_calib.c` — auto-calibration tests
 - `Reprojection/tests/sim_latency.c` — latency simulator / regression test
 
 No new files were added to the Xcode project. The new headers are header-only and
@@ -138,10 +186,12 @@ included by relative path.
 
 ## Ideas for later
 
-- **Auto-calibration:** spin the camera and measure screen motion with optical flow
-  to work out turn speed and FOV automatically.
-- **Host frame stamping (Apollo fork):** tag each frame with the last input
-  the game had seen, replacing the RTT estimate with an exact value.
+- **Host frame stamping (Apollo fork):** have the PC tag each frame with the exact
+  last input the game had seen. Auto-calibration already measures the average
+  latency from the video. Stamping would also remove frame-to-frame variation, but
+  it needs a custom Apollo on the PC and a protocol change on both ends.
+- **Continuous calibration:** keep measuring motion in the background during normal
+  play and nudge the settings over time.
 - **HUD masks:** keep the HUD still while the world shifts.
 - **Android/RP6 port:** reuse `Reprojection.h` in moonlight-android with a
   `TextureView`/`SurfaceView` transform.

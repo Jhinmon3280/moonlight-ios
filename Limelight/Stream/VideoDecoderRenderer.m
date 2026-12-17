@@ -25,7 +25,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 #pragma mark - Reprojection shared state
 
 #import "ReprojectionBridge.h"
+#include "ReprojectionCalib.h"
 #include <pthread.h>
+@import VideoToolbox;
 
 // The portable core uses its own button bits; make sure they match Moonlight's
 #if (RP_BTN_UP != UP_FLAG) || (RP_BTN_DOWN != DOWN_FLAG) || (RP_BTN_LEFT != LEFT_FLAG) || \
@@ -41,6 +43,7 @@ static RpHistory s_rpHistory;
 static RpMenu s_rpMenu;
 static NSString* s_rpProfile = @"default";
 static double s_rpDisplayScale = 1.0;   // main thread only
+static RpCalib s_rpCal;                 // auto-calibration recording (guarded by s_rpLock)
 
 double RpBridgeDisplayScale(void)
 {
@@ -76,6 +79,7 @@ void RpBridgeLoadProfile(NSString* appName)
         RP_LOAD_FLOAT(marginPct);
         RP_LOAD_INT(edgeZoom);
         RP_LOAD_INT(showDebug);
+        RP_LOAD_FLOAT(viewFovDeg);
 #undef RP_LOAD_INT
 #undef RP_LOAD_FLOAT
     }
@@ -105,6 +109,7 @@ static void RpSaveProfile(const RpConfig* cfg, NSString* profile)
         @"marginPct": @(cfg->marginPct),
         @"edgeZoom": @(cfg->edgeZoom),
         @"showDebug": @(cfg->showDebug),
+        @"viewFovDeg": @(cfg->viewFovDeg),
     };
     [[NSUserDefaults standardUserDefaults] setObject:dict forKey:RpDefaultsKey(profile)];
 }
@@ -115,16 +120,89 @@ int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightSti
 
     pthread_mutex_lock(&s_rpLock);
     int action = rp_menu_on_input(&s_rpMenu, &s_rpConfig, buttonFlags);
+    float sx = 0.0f, sy = 0.0f;   // the host sees a released stick while the menu holds input back
     if (action == RP_ACT_SEND) {
-        rp_history_push(&s_rpHistory, nowUs, rp_axis_from_raw(rightStickX), rp_axis_from_raw(rightStickY));
+        sx = rp_axis_from_raw(rightStickX);
+        sy = rp_axis_from_raw(rightStickY);
     }
-    else {
-        // The host sees a released stick while the menu holds input back
-        rp_history_push(&s_rpHistory, nowUs, 0.0f, 0.0f);
-    }
+    rp_history_push(&s_rpHistory, nowUs, sx, sy);
+    rp_cal_add_stick(&s_rpCal, nowUs, sx, sy);   // no-op unless calibrating
     pthread_mutex_unlock(&s_rpLock);
 
     return action;
+}
+
+#pragma mark - Auto-calibration decoder
+
+// Per-session state used only on VideoToolbox's output thread
+typedef struct {
+    RpFlowProfile prev;
+    int havePrev;
+    uint64_t prevContentUs;
+} RpCalDecodeCtx;
+
+enum {
+    RP_CAL_IDLE = 0,
+    RP_CAL_WAIT_IDR,     // asked the host for a keyframe to start decoding from
+    RP_CAL_RECORDING,    // player looks around, we measure motion
+    RP_CAL_FITTING,      // crunching numbers on a background queue
+    RP_CAL_RESULT,       // showing the result for a few seconds
+};
+
+static void RpCalDecodeOutput(void* decompressionOutputRefCon, void* sourceFrameRefCon,
+                              OSStatus status, VTDecodeInfoFlags infoFlags,
+                              CVImageBufferRef imageBuffer, CMTime presentationTimeStamp,
+                              CMTime presentationDuration)
+{
+    RpCalDecodeCtx* ctx = (RpCalDecodeCtx*)decompressionOutputRefCon;
+    uint64_t contentUs = (uint64_t)(uintptr_t)sourceFrameRefCon;
+    if (status != noErr || imageBuffer == NULL || ctx == NULL) {
+        return;
+    }
+    
+    OSType fmt = CVPixelBufferGetPixelFormatType(imageBuffer);
+    int bytesPerSample;
+    switch (fmt) {
+        case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+        case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+            bytesPerSample = 1;
+            break;
+        case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+        case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+            bytesPerSample = 2;
+            break;
+        default:
+            return;   // unexpected format: skip the frame
+    }
+    
+    if (CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return;
+    }
+    const uint8_t* luma = CVPixelBufferGetBaseAddressOfPlane(imageBuffer, 0);
+    int w = (int)CVPixelBufferGetWidthOfPlane(imageBuffer, 0);
+    int h = (int)CVPixelBufferGetHeightOfPlane(imageBuffer, 0);
+    size_t rowBytes = CVPixelBufferGetBytesPerRowOfPlane(imageBuffer, 0);
+    
+    RpFlowProfile cur;
+    double dx = 0, dy = 0, cx = -1, cy = -1;
+    if (ctx->havePrev) {
+        rp_flow_measure(&ctx->prev, luma, w, h, rowBytes, bytesPerSample, &cur, &dx, &dy, &cx, &cy);
+    }
+    else {
+        rp_flow_make_profile(luma, w, h, rowBytes, bytesPerSample, &cur);
+    }
+    CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    
+    if (ctx->havePrev && cur.valid && contentUs > ctx->prevContentUs) {
+        pthread_mutex_lock(&s_rpLock);
+        rp_cal_add_frame(&s_rpCal, ctx->prevContentUs, contentUs, dx, dy, cx, cy);
+        pthread_mutex_unlock(&s_rpLock);
+    }
+    if (cur.valid) {
+        ctx->prev = cur;
+        ctx->havePrev = 1;
+        ctx->prevContentUs = contentUs;
+    }
 }
 
 @implementation VideoDecoderRenderer {
@@ -154,6 +232,13 @@ int RpBridgeOnControllerState(int buttonFlags, short rightStickX, short rightSti
     NSString* _rpLabelText;
     CFTimeInterval _rpLastDebugUpdate;
     CFTimeInterval _rpHintUntil;
+    
+    // Auto-calibration (main thread, except the decode context)
+    int _rpCalState;
+    VTDecompressionSessionRef _rpCalSession;
+    RpCalDecodeCtx* _rpCalCtx;
+    CFTimeInterval _rpCalResultUntil;
+    NSString* _rpCalMessage;
 }
 
 - (void)reinitializeDisplayLayer
@@ -288,6 +373,227 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     [self updateReprojection:sender];
 }
 
+#pragma mark - Auto-calibration
+
+- (void)dealloc
+{
+    [self calibrationTeardownSession];
+    free(_rpCalCtx);
+}
+
+// Content time of the frame just submitted: when the host had seen input up to,
+// on our clock, before the user's latency offset (which calibration measures).
+- (uint64_t)calibrationContentTimeUs
+{
+    uint32_t rttMs = 0;
+    if (!LiGetEstimatedRttInfo(&rttMs, NULL)) {
+        rttMs = 0;
+    }
+    uint64_t backUs = (uint64_t)((rttMs + _rpFrameHostMs) * 1000.0);
+    return _rpFrameRecvUs > backUs ? _rpFrameRecvUs - backUs : 0;
+}
+
+- (void)calibrationTeardownSession
+{
+    if (_rpCalSession != NULL) {
+        VTDecompressionSessionWaitForAsynchronousFrames(_rpCalSession);
+        VTDecompressionSessionInvalidate(_rpCalSession);
+        CFRelease(_rpCalSession);
+        _rpCalSession = NULL;
+    }
+}
+
+// Stops recording stick input (safe to call any time)
+- (void)calibrationEndRecording
+{
+    pthread_mutex_lock(&s_rpLock);
+    s_rpCal.active = 0;
+    pthread_mutex_unlock(&s_rpLock);
+}
+
+- (void)calibrationFail:(NSString*)message link:(CADisplayLink*)link
+{
+    [self calibrationTeardownSession];
+    [self calibrationEndRecording];
+    _rpCalMessage = message;
+    _rpCalState = RP_CAL_RESULT;
+    _rpCalResultUntil = link != nil ? link.timestamp + 8.0 : CACurrentMediaTime() + 8.0;
+}
+
+- (BOOL)calibrationCreateSession
+{
+    if (formatDesc == NULL) {
+        return NO;
+    }
+    if (_rpCalCtx == NULL) {
+        _rpCalCtx = calloc(1, sizeof(RpCalDecodeCtx));
+        if (_rpCalCtx == NULL) {
+            return NO;
+        }
+    }
+    memset(_rpCalCtx, 0, sizeof(*_rpCalCtx));
+    
+    VTDecompressionOutputCallbackRecord cb = { RpCalDecodeOutput, _rpCalCtx };
+    // Ask for 8-bit luma; if the decoder can't convert (e.g. some HDR streams),
+    // fall back to its native format, which the callback also understands.
+    NSDictionary* attrs = @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) };
+    OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault, formatDesc, NULL,
+                                               (__bridge CFDictionaryRef)attrs, &cb, &_rpCalSession);
+    if (st != noErr) {
+        _rpCalSession = NULL;
+        st = VTDecompressionSessionCreate(kCFAllocatorDefault, formatDesc, NULL, NULL, &cb, &_rpCalSession);
+    }
+    if (st != noErr) {
+        Log(LOG_E, @"Reprojection calibration: decoder creation failed: %d", (int)st);
+        _rpCalSession = NULL;
+        return NO;
+    }
+    return YES;
+}
+
+// Called from submitDecodeBuffer (main thread) with each frame sent to the display
+- (void)calibrationSubmitSample:(CMSampleBufferRef)sampleBuffer isIdr:(BOOL)isIdr
+{
+    if (_rpCalState == RP_CAL_WAIT_IDR) {
+        if (!isIdr) {
+            return;   // decoding has to start at a keyframe
+        }
+        if (![self calibrationCreateSession]) {
+            [self calibrationFail:@"Auto-calibrate: couldn't start the video decoder. Try again." link:nil];
+            return;
+        }
+        // Start recording, beginning with the stick value currently in effect
+        pthread_mutex_lock(&s_rpLock);
+        float x = s_rpHistory.baseX, y = s_rpHistory.baseY;
+        if (s_rpHistory.count > 0) {
+            const RpSample* last = rp_history_at(&s_rpHistory, s_rpHistory.count - 1);
+            x = last->x;
+            y = last->y;
+        }
+        rp_cal_start(&s_rpCal, LiGetMicroseconds(), x, y);
+        pthread_mutex_unlock(&s_rpLock);
+        _rpCalState = RP_CAL_RECORDING;
+    }
+    
+    if (_rpCalState != RP_CAL_RECORDING || _rpCalSession == NULL) {
+        return;
+    }
+    if (isIdr && !VTDecompressionSessionCanAcceptFormatDescription(_rpCalSession, formatDesc)) {
+        [self calibrationFail:@"Auto-calibrate stopped: the stream format changed. Try again." link:nil];
+        return;
+    }
+    
+    uint64_t contentUs = [self calibrationContentTimeUs];
+    VTDecodeInfoFlags infoFlags = 0;
+    OSStatus st = VTDecompressionSessionDecodeFrame(_rpCalSession, sampleBuffer,
+                                                    kVTDecodeFrame_EnableAsynchronousDecompression |
+                                                    kVTDecodeFrame_1xRealTimePlayback,
+                                                    (void*)(uintptr_t)contentUs, &infoFlags);
+    if (st != noErr) {
+        // Decoding reference chain is broken; need a new keyframe
+        Log(LOG_W, @"Reprojection calibration: decode failed: %d", (int)st);
+        [self calibrationTeardownSession];
+        _rpCalState = RP_CAL_WAIT_IDR;
+        _rpCalResultUntil = CACurrentMediaTime() + 5.0;   // restart the keyframe timeout
+        pthread_mutex_lock(&s_rpLock);
+        s_rpCal.active = 0;
+        pthread_mutex_unlock(&s_rpLock);
+        LiRequestIdrFrame();
+    }
+}
+
+// Drives the calibration state machine; returns overlay text or nil
+- (NSString*)calibrationTick:(CADisplayLink*)link requested:(BOOL)requested hfov:(float)hfovDeg
+{
+    if (requested && (_rpCalState == RP_CAL_IDLE || _rpCalState == RP_CAL_RESULT)) {
+        if (formatDesc == NULL) {
+            [self calibrationFail:@"Auto-calibrate: no video yet. Try again in a moment." link:link];
+        }
+        else {
+            _rpCalState = RP_CAL_WAIT_IDR;
+            _rpCalResultUntil = link.timestamp + 5.0;   // give up waiting for a keyframe after 5 s
+            LiRequestIdrFrame();
+        }
+    }
+    
+    switch (_rpCalState) {
+        case RP_CAL_WAIT_IDR:
+            if (link.timestamp > _rpCalResultUntil) {
+                [self calibrationFail:@"Auto-calibrate: the PC didn't send a keyframe. Try again." link:link];
+                return _rpCalMessage;
+            }
+            return @"AUTO-CALIBRATE: starting...";
+            
+        case RP_CAL_RECORDING: {
+            pthread_mutex_lock(&s_rpLock);
+            uint64_t nowUs = LiGetMicroseconds();
+            BOOL done = rp_cal_done(&s_rpCal, nowUs);
+            int secondsLeft = (int)((s_rpCal.startUs + RP_CAL_DURATION_US > nowUs ?
+                                     s_rpCal.startUs + RP_CAL_DURATION_US - nowUs : 0) / 1000000) + 1;
+            int frames = s_rpCal.nFrames;
+            RpCalib* copy = NULL;
+            if (done) {
+                s_rpCal.active = 0;
+                copy = malloc(sizeof(RpCalib));
+                if (copy != NULL) {
+                    memcpy(copy, &s_rpCal, sizeof(RpCalib));
+                }
+            }
+            pthread_mutex_unlock(&s_rpLock);
+            
+            if (!done) {
+                return [NSString stringWithFormat:
+                        @"AUTO-CALIBRATING  %d s\n"
+                        @"Stand still and turn the camera with the right stick:\n"
+                        @"left/right and up/down, slow and fast, with stops.\n"
+                        @"(%d frames measured)", secondsLeft, frames];
+            }
+            
+            [self calibrationTeardownSession];
+            if (copy == NULL) {
+                [self calibrationFail:@"Auto-calibrate: out of memory." link:link];
+                return _rpCalMessage;
+            }
+            _rpCalState = RP_CAL_FITTING;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                RpCalResult result;
+                rp_cal_fit(copy, hfovDeg, &result);
+                free(copy);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (result.ok) {
+                        pthread_mutex_lock(&s_rpLock);
+                        rp_cal_apply(&result, &s_rpConfig);
+                        s_rpMenu.dirty = 1;   // saved on the next refresh
+                        pthread_mutex_unlock(&s_rpLock);
+                    }
+                    Log(LOG_I, @"Reprojection calibration: %s", result.message);
+                    self->_rpCalMessage = [NSString stringWithUTF8String:result.message] ?: @"Auto-calibrate finished.";
+                    if (!result.ok) {
+                        self->_rpCalMessage = [@"Auto-calibrate failed: " stringByAppendingString:self->_rpCalMessage];
+                    }
+                    self->_rpCalState = RP_CAL_RESULT;
+                    self->_rpCalResultUntil = CACurrentMediaTime() + 8.0;
+                });
+            });
+            return @"AUTO-CALIBRATE: calculating...";
+        }
+            
+        case RP_CAL_FITTING:
+            return @"AUTO-CALIBRATE: calculating...";
+            
+        case RP_CAL_RESULT:
+            if (CACurrentMediaTime() > _rpCalResultUntil) {
+                _rpCalState = RP_CAL_IDLE;
+                _rpCalMessage = nil;
+                return nil;
+            }
+            return _rpCalMessage;
+            
+        default:
+            return nil;
+    }
+}
+
 #pragma mark - Reprojection
 
 - (void)reprojectionLinkCallback:(CADisplayLink *)link
@@ -322,10 +628,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     char menuText[1024];
     menuText[0] = 0;
     
+    BOOL calRequested;
     pthread_mutex_lock(&s_rpLock);
     cfg = s_rpConfig;
     menuActive = s_rpMenu.active;
     profile = s_rpProfile;
+    calRequested = s_rpMenu.calRequested;
+    s_rpMenu.calRequested = 0;
     if (s_rpMenu.dirty) {
         s_rpMenu.dirty = 0;
         saveCfg = s_rpConfig;
@@ -374,9 +683,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     if (_rpHintUntil == 0 && _rpHaveFrame) {
         _rpHintUntil = link.timestamp + 4.0;
     }
+    NSString* calText = [self calibrationTick:link requested:calRequested hfov:cfg.hfovDeg];
     NSString* text = nil;
     if (menuActive) {
         text = [NSString stringWithUTF8String:menuText];
+    }
+    else if (calText != nil) {
+        text = calText;
     }
     else if (!cfg.showDebug && link.timestamp < _rpHintUntil) {
         text = [NSString stringWithFormat:@"Reprojection %@ [%@]  -  L3+R3 for settings",
@@ -458,11 +771,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     if ([NSThread isMainThread]) {
         [_displayLink invalidate];
         [_rpDisplayLink invalidate];
+        [self calibrationTeardownSession];
+        [self calibrationEndRecording];
     }
     else {
         dispatch_sync(dispatch_get_main_queue(), ^{
             [self->_displayLink invalidate];
             [self->_rpDisplayLink invalidate];
+            [self calibrationTeardownSession];
+            [self calibrationEndRecording];
         });
     }
 }
@@ -926,6 +1243,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     if (du->frameHostProcessingLatency != 0) {
         // Zero means "not provided" or a repeated frame: keep the last value
         self->_rpFrameHostMs = du->frameHostProcessingLatency / 10.0;
+    }
+    
+    // Auto-calibration: decode a copy of the frame to measure how the picture moved
+    if (self->_rpCalState == RP_CAL_WAIT_IDR || self->_rpCalState == RP_CAL_RECORDING) {
+        [self calibrationSubmitSample:sampleBuffer isIdr:(du->frameType == FRAME_TYPE_IDR)];
     }
     
     if (du->frameType == FRAME_TYPE_IDR) {

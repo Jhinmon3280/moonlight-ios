@@ -64,6 +64,9 @@ typedef struct {
     float marginPct;        // max correction, % of screen per side
     int   edgeZoom;         // 1 = zoom in to hide edges, 0 = black edges
     int   showDebug;        // 0/1 on-screen stats
+    float viewFovDeg;       // Wide-FOV mode: 0 = off. Otherwise the game is set to
+                            // hfovDeg (wider) and we crop back to this view FOV,
+                            // using the real extra picture as the shift border.
 } RpConfig;
 
 static inline void rp_config_defaults(RpConfig* c)
@@ -79,6 +82,7 @@ static inline void rp_config_defaults(RpConfig* c)
     c->marginPct = 6.0f;
     c->edgeZoom = 1;
     c->showDebug = 0;
+    c->viewFovDeg = 0.0f;
 }
 
 static inline float rp_clampf(float v, float lo, float hi)
@@ -107,6 +111,15 @@ static inline void rp_config_sanitize(RpConfig* c)
     c->marginPct = rp_clampf(c->marginPct, 1.0f, 20.0f);
     c->edgeZoom = c->edgeZoom ? 1 : 0;
     c->showDebug = c->showDebug ? 1 : 0;
+    if (!(c->viewFovDeg >= 30.0f) || c->viewFovDeg >= c->hfovDeg) {
+        c->viewFovDeg = 0.0f;   // off (also catches NaN)
+    }
+}
+
+// Wide-FOV mode is active when a view FOV narrower than the game FOV is set
+static inline int rp_wide_fov_active(const RpConfig* c)
+{
+    return c->viewFovDeg >= 30.0f && c->viewFovDeg < c->hfovDeg;
 }
 
 // ---------------------------------------------------------------------------
@@ -334,21 +347,31 @@ static inline RpTransform rp_compute_transform(const RpConfig* c, double yawDeg,
                                                double w, double h)
 {
     RpTransform t;
-    double margin = c->marginPct / 100.0;
-    t.scale = c->edgeZoom ? (1.0 + 2.0 * margin) : 1.0;
+    double halfFov = c->hfovDeg * RP_PI / 360.0;
+    double margin;
+    if (rp_wide_fov_active(c)) {
+        // Crop the wider game picture back to the view FOV. Everything outside
+        // the view is real picture we can shift into.
+        t.scale = tan(halfFov) / tan(c->viewFovDeg * RP_PI / 360.0);
+        margin = (t.scale - 1.0) / 2.0;
+    }
+    else {
+        margin = c->marginPct / 100.0;
+        t.scale = c->edgeZoom ? (1.0 + 2.0 * margin) : 1.0;
+    }
     t.dx = 0.0;
     t.dy = 0.0;
     if (w <= 0.0 || h <= 0.0) return t;
 
-    // Pinhole focal length in points (square pixels: same for both axes)
-    double halfFov = c->hfovDeg * RP_PI / 360.0;
-    double f = (w * 0.5) / tan(halfFov);
+    // Pinhole focal length of the (unscaled) layer, in points. The shift is
+    // applied after scaling, so it must be scaled too.
+    double f = (w * 0.5) / tan(halfFov) * t.scale;
 
     // Camera turns right -> world slides left. Camera turns up -> world slides down.
     double dx = -f * tan(yawDeg * RP_PI / 180.0);
     double dy = f * tan(pitchDeg * RP_PI / 180.0);
 
-    // Never shift past the hidden border
+    // Never shift past the hidden border (in screen points: margin of the layer)
     double maxX = margin * w;
     double maxY = margin * h;
     t.dx = rp_clampd(dx, -maxX, maxX);
@@ -370,7 +393,9 @@ enum {
     RP_ITEM_OFFSET,
     RP_ITEM_MARGIN,
     RP_ITEM_EDGE,
+    RP_ITEM_VIEWFOV,
     RP_ITEM_DEBUG,
+    RP_ITEM_AUTOCAL,
     RP_ITEM_COUNT
 };
 
@@ -386,6 +411,7 @@ typedef struct {
     int prevFlags;
     int waitRelease;   // after closing, swallow input until all buttons released
     int dirty;         // config changed; glue should save the profile
+    int calRequested;  // user chose Auto-calibrate; glue starts it and clears this
 } RpMenu;
 
 static inline void rp_menu_reset(RpMenu* m)
@@ -407,6 +433,16 @@ static inline void rp_menu_adjust(RpConfig* c, int item, int dir, int big)
     case RP_ITEM_OFFSET:   c->latencyOffsetMs += dir * 2.0f * mul; break;
     case RP_ITEM_MARGIN:   c->marginPct += dir * 1.0f * (big ? 5.0f : 1.0f); break;
     case RP_ITEM_EDGE:     c->edgeZoom = !c->edgeZoom; break;
+    case RP_ITEM_VIEWFOV:
+        if (c->viewFovDeg <= 0.0f) {
+            if (dir > 0) c->viewFovDeg = c->hfovDeg - 10.0f;   // turn on
+        }
+        else {
+            c->viewFovDeg += dir * 1.0f * mul;
+            if (c->viewFovDeg < 30.0f) c->viewFovDeg = 0.0f;    // below range = off
+            if (c->viewFovDeg >= c->hfovDeg) c->viewFovDeg = c->hfovDeg - 1.0f;
+        }
+        break;
     case RP_ITEM_DEBUG:    c->showDebug = !c->showDebug; break;
     default: break;
     }
@@ -431,6 +467,7 @@ static inline void rp_menu_reset_item(RpConfig* c, int item)
     case RP_ITEM_OFFSET:   c->latencyOffsetMs = d.latencyOffsetMs; break;
     case RP_ITEM_MARGIN:   c->marginPct = d.marginPct; break;
     case RP_ITEM_EDGE:     c->edgeZoom = d.edgeZoom; break;
+    case RP_ITEM_VIEWFOV:  c->viewFovDeg = d.viewFovDeg; break;
     case RP_ITEM_DEBUG:    c->showDebug = d.showDebug; break;
     default: break;
     }
@@ -465,6 +502,13 @@ static inline int rp_menu_on_input(RpMenu* m, RpConfig* c, int flags)
         m->waitRelease = 1;
         return RP_ACT_SKIP;
     }
+    if (m->item == RP_ITEM_AUTOCAL && (pressed & (RP_BTN_A | RP_BTN_RIGHT))) {
+        m->calRequested = 1;
+        m->active = 0;
+        m->dirty = 1;
+        m->waitRelease = 1;
+        return RP_ACT_SKIP;
+    }
     if (pressed & RP_BTN_UP)   m->item = (m->item + RP_ITEM_COUNT - 1) % RP_ITEM_COUNT;
     if (pressed & RP_BTN_DOWN) m->item = (m->item + 1) % RP_ITEM_COUNT;
     if (pressed & RP_BTN_RIGHT) rp_menu_adjust(c, m->item, +1, 0);
@@ -487,9 +531,21 @@ static inline void rp_item_text(const RpConfig* c, int item, char* buf, size_t n
     case RP_ITEM_CURVE:    snprintf(buf, n, "Response curve: %.1f", c->curveExp); break;
     case RP_ITEM_INVERT:   snprintf(buf, n, "Invert Y: %s", c->invertY ? "ON" : "OFF"); break;
     case RP_ITEM_OFFSET:   snprintf(buf, n, "Latency offset: %+.0f ms", c->latencyOffsetMs); break;
-    case RP_ITEM_MARGIN:   snprintf(buf, n, "Max shift: %.0f%%", c->marginPct); break;
-    case RP_ITEM_EDGE:     snprintf(buf, n, "Edges: %s", c->edgeZoom ? "Zoom" : "Black"); break;
+    case RP_ITEM_MARGIN:
+        if (rp_wide_fov_active(c)) {
+            RpTransform t = rp_compute_transform(c, 0.0, 0.0, 1.0, 1.0);
+            snprintf(buf, n, "Max shift: %.0f%% (from wide FOV)", (t.scale - 1.0) * 50.0);
+        }
+        else snprintf(buf, n, "Max shift: %.0f%%", c->marginPct);
+        break;
+    case RP_ITEM_EDGE:     snprintf(buf, n, "Edges: %s%s", c->edgeZoom ? "Zoom" : "Black",
+                                    rp_wide_fov_active(c) ? " (using wide FOV)" : ""); break;
+    case RP_ITEM_VIEWFOV:
+        if (rp_wide_fov_active(c)) snprintf(buf, n, "Wide FOV: view %.0f of %.0f deg", c->viewFovDeg, c->hfovDeg);
+        else snprintf(buf, n, "Wide FOV: OFF");
+        break;
     case RP_ITEM_DEBUG:    snprintf(buf, n, "Debug stats: %s", c->showDebug ? "ON" : "OFF"); break;
+    case RP_ITEM_AUTOCAL:  snprintf(buf, n, "Auto-calibrate (A, then look around 12 s)"); break;
     default: if (n) buf[0] = 0; break;
     }
 }

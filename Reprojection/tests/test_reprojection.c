@@ -155,15 +155,34 @@ static void test_transform(void)
     rp_config_defaults(&c);   // fov 90, margin 5%, zoom on
     c.marginPct = 20.0f;
 
-    // 90deg FOV, width 1000 -> f = 500. Yaw 5deg right -> dx = -500*tan(5deg)
+    // 90deg FOV, width 1000 -> f = 500, zoomed 1.4x on screen -> 700.
+    // Yaw 5deg right -> dx = -700*tan(5deg)
     RpTransform t = rp_compute_transform(&c, 5.0, 0.0, 1000.0, 500.0);
-    NEAR(t.dx, -500.0 * tan(5.0 * RP_PI / 180.0), 1e-6);
+    NEAR(t.dx, -700.0 * tan(5.0 * RP_PI / 180.0), 1e-6);
     NEAR(t.dy, 0.0, 1e-9);
     NEAR(t.scale, 1.4, 1e-6);
 
     // Pitch up -> world moves down (+dy)
     t = rp_compute_transform(&c, 0.0, 3.0, 1000.0, 500.0);
-    NEAR(t.dy, 500.0 * tan(3.0 * RP_PI / 180.0), 1e-6);
+    NEAR(t.dy, 700.0 * tan(3.0 * RP_PI / 180.0), 1e-6);
+
+    // Geometric check: after the shift, a world point at yaw angle a appears
+    // where it would after the camera turns by the reprojected angle. The point
+    // at the screen center (a = 0) must land where angle -yaw projects on screen.
+    {
+        double w = 1000.0, yaw = 4.0;
+        t = rp_compute_transform(&c, yaw, 0.0, w, 500.0);
+        double fScreen = (w * 0.5) / tan(c.hfovDeg * RP_PI / 360.0) * t.scale;
+        double expected = fScreen * tan(-yaw * RP_PI / 180.0);   // screen x of old center
+        NEAR(t.dx, expected, 1e-6);
+    }
+
+    // Black edges: no zoom, so the screen focal length is unscaled
+    c.edgeZoom = 0;
+    t = rp_compute_transform(&c, 5.0, 0.0, 1000.0, 500.0);
+    NEAR(t.scale, 1.0, 1e-9);
+    NEAR(t.dx, -500.0 * tan(5.0 * RP_PI / 180.0), 1e-6);
+    c.edgeZoom = 1;
 
     // Clamped to margin
     c.marginPct = 5.0f;
@@ -179,6 +198,81 @@ static void test_transform(void)
     // Degenerate size
     t = rp_compute_transform(&c, 10.0, 10.0, 0.0, 0.0);
     NEAR(t.dx, 0.0, 1e-9); NEAR(t.dy, 0.0, 1e-9);
+}
+
+static void test_wide_fov(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    c.hfovDeg = 100.0f;
+    c.viewFovDeg = 90.0f;
+    rp_config_sanitize(&c);
+    CHECK(rp_wide_fov_active(&c));
+
+    // Crop factor = tan(50)/tan(45)
+    double s = tan(50.0 * RP_PI / 180.0);
+    RpTransform t = rp_compute_transform(&c, 0.0, 0.0, 1000.0, 500.0);
+    NEAR(t.scale, s, 1e-6);
+
+    // After cropping, the screen shows exactly the view FOV: the screen edge
+    // (x = 500 from center) is at angle 45 deg
+    double fScreen = 500.0 / tan(50.0 * RP_PI / 180.0) * t.scale;
+    NEAR(atan(500.0 / fScreen) * 180.0 / RP_PI, 45.0, 1e-6);
+
+    // Border available = (s-1)/2 of the width, used instead of marginPct
+    c.marginPct = 1.0f;
+    t = rp_compute_transform(&c, -30.0, 0.0, 1000.0, 500.0);
+    NEAR(t.dx, (s - 1.0) / 2.0 * 1000.0, 1e-6);
+
+    // Edge mode is ignored in wide-FOV mode (always cropped)
+    c.edgeZoom = 0;
+    t = rp_compute_transform(&c, 0.0, 0.0, 1000.0, 500.0);
+    NEAR(t.scale, s, 1e-6);
+
+    // Invalid: view >= game FOV turns it off
+    c.viewFovDeg = 100.0f;
+    rp_config_sanitize(&c);
+    CHECK(!rp_wide_fov_active(&c));
+    NEAR(c.viewFovDeg, 0.0, 1e-9);
+
+    // Menu: right turns it on at game-10, left below 30 turns it off
+    RpMenu m;
+    rp_menu_reset(&m);
+    m.active = 1;
+    m.item = RP_ITEM_VIEWFOV;
+    c.hfovDeg = 100.0f; c.viewFovDeg = 0.0f;
+    rp_menu_on_input(&m, &c, RP_BTN_RIGHT); rp_menu_on_input(&m, &c, 0);
+    NEAR(c.viewFovDeg, 90.0, 1e-6);
+    for (int i = 0; i < 20; i++) { rp_menu_on_input(&m, &c, RP_BTN_RIGHT); rp_menu_on_input(&m, &c, 0); }
+    NEAR(c.viewFovDeg, 99.0, 1e-6);   // capped below game FOV
+    for (int i = 0; i < 10; i++) { rp_menu_on_input(&m, &c, RP_BTN_LB); rp_menu_on_input(&m, &c, 0); }
+    NEAR(c.viewFovDeg, 0.0, 1e-9);    // off
+
+    char line[96];
+    c.viewFovDeg = 90.0f;
+    rp_item_text(&c, RP_ITEM_VIEWFOV, line, sizeof(line));
+    CHECK(strstr(line, "view 90 of 100") != NULL);
+    rp_item_text(&c, RP_ITEM_MARGIN, line, sizeof(line));
+    CHECK(strstr(line, "from wide FOV") != NULL);
+}
+
+static void test_autocal_menu(void)
+{
+    RpConfig c;
+    rp_config_defaults(&c);
+    RpMenu m;
+    rp_menu_reset(&m);
+    rp_menu_on_input(&m, &c, RP_MENU_COMBO);
+    rp_menu_on_input(&m, &c, 0);
+    m.item = RP_ITEM_AUTOCAL;
+    CHECK(rp_menu_on_input(&m, &c, RP_BTN_A) == RP_ACT_SKIP);
+    CHECK(m.calRequested && !m.active && m.waitRelease);
+    CHECK(rp_menu_on_input(&m, &c, 0) == RP_ACT_SEND);
+    // Other items don't request calibration
+    rp_menu_reset(&m);
+    m.active = 1; m.item = RP_ITEM_YAW;
+    rp_menu_on_input(&m, &c, RP_BTN_A);
+    CHECK(!m.calRequested);
 }
 
 static void test_sanitize(void)
@@ -248,8 +342,10 @@ static void test_menu(void)
     rp_menu_on_input(&m, &c, RP_BTN_UP);
     rp_menu_on_input(&m, &c, 0);
     CHECK(m.item == RP_ITEM_COUNT - 1);
+    CHECK(m.item == RP_ITEM_AUTOCAL);
 
     // Toggle debug with A
+    m.item = RP_ITEM_DEBUG;
     rp_menu_on_input(&m, &c, RP_BTN_A);
     rp_menu_on_input(&m, &c, 0);
     CHECK(c.showDebug == 1);
@@ -405,6 +501,8 @@ int main(void)
     test_window();
     test_transform();
     test_sanitize();
+    test_wide_fov();
+    test_autocal_menu();
     test_menu();
     test_format();
     test_clock_sync();

@@ -26,6 +26,13 @@ jobs:
             -o rp_test Reprojection/tests/test_reprojection.c -lm
           ./rp_test
 
+      - name: Auto-calibration tests (motion measurement + fitting)
+        run: |
+          gcc -std=gnu99 -Wall -Wextra -Werror -Wshadow -O1 \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o rp_cal Reprojection/tests/test_calib.c -lm
+          ./rp_cal
+
       - name: Latency simulation (fails if lag hiding regresses)
         run: |
           gcc -std=gnu99 -O2 -Wall -Wextra -Werror -o rp_sim Reprojection/tests/sim_latency.c -lm

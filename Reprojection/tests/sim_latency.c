@@ -11,7 +11,7 @@
 // Build & run:
 //   cc -std=gnu99 -O2 -Wall -Wextra -o /tmp/rp_sim Reprojection/tests/sim_latency.c -lm && /tmp/rp_sim
 
-#include "../../Limelight/Stream/Reprojection.h"
+#include "../../Limelight/Stream/ReprojectionCalib.h"
 
 #include <stdlib.h>
 
@@ -165,6 +165,11 @@ static const char* kMethodNames[M_COUNT] = {
 
 typedef struct { double sumSq, maxAbs; long n; double p95; } Stats;
 
+// Optional hooks: calibrate during a run, or run with a given config
+static RpCalib* g_cal = NULL;
+static const RpConfig* g_cfgOverride = NULL;
+#define SIM_CAL_START_US 5000000ULL
+
 static int cmp_double(const void* a, const void* b)
 {
     double x = *(const double*)a, y = *(const double*)b;
@@ -181,6 +186,7 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
     truth.curveExp = 1.5f;
     RpConfig cfg = truth;                       // what the user calibrated
     cfg.yawSpeedDeg = (float)(truth.yawSpeedDeg * speedMiscal);
+    if (g_cfgOverride) cfg = *g_cfgOverride;
     cfg.marginPct = (float)marginPct;
 
     static RpHistory hist;
@@ -216,6 +222,37 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
     const double streamPeriodUs = 1e6 / sc->streamFps;
     const double dispPeriodUs = 1e6 / sc->displayHz;
     const double f = 0.5 / tan(truth.hfovDeg * RP_PI / 360.0);   // focal in screen widths (w = 1)
+
+    if (g_cal) {
+        // Auto-calibration exactly as the app does it: stick log + motion between
+        // consecutive decoded frames, each frame's content time from the same
+        // clock-sync / RTT / host-latency estimate the app uses.
+        rp_cal_start(g_cal, SIM_CAL_START_US, 0, 0);
+        uint64_t calEnd = SIM_CAL_START_US + RP_CAL_DURATION_US;
+        for (int k = 0; k < g_nReports; k++) {
+            if (g_reportUs[k] >= SIM_CAL_START_US && g_reportUs[k] < calEnd) {
+                rp_cal_add_stick(g_cal, g_reportUs[k], g_reportVal[k], 0.0f);
+            }
+            else if (g_reportUs[k] < SIM_CAL_START_US) {
+                g_cal->initX = g_reportVal[k];
+            }
+        }
+        RpClockSync cs;
+        rp_clock_reset(&cs);
+        uint64_t prevT = 0;
+        double prevYaw = 0;
+        for (int k = 0; k < nFrames; k++) {
+            rp_clock_update(&cs, fr[k].recvUs, fr[k].ptsUs);
+            uint64_t onTime = rp_clock_ontime_recv(&cs, fr[k].recvUs, fr[k].ptsUs);
+            uint64_t contentUs = onTime - (uint64_t)((rttEstMs + fr[k].hostMs) * 1000);
+            if (fr[k].readyUs >= SIM_CAL_START_US && fr[k].readyUs < calEnd && prevT) {
+                double dx = -f * (fr[k].contentYaw - prevYaw) * RP_PI / 180.0 + (urand() - 0.5) * 0.0006;
+                rp_cal_add_frame(g_cal, prevT, contentUs, dx, 0.0, 0.95, 0.1);
+            }
+            prevT = contentUs;
+            prevYaw = fr[k].contentYaw;
+        }
+    }
 
     for (int m = 0; m < M_COUNT; m++) {
         RpClockSync cs;
@@ -259,7 +296,8 @@ static void run(const Scenario* sc, double speedMiscal, double marginPct, Stats 
                 double yaw, pitch;
                 rp_integrate(&hist, &cfg, displayUs - (uint64_t)(w * 1000), displayUs, &yaw, &pitch);
                 RpTransform t = rp_compute_transform(&cfg, yaw, 0.0, 1.0, 9.0 / 16.0);
-                corr = atan(-t.dx / f) * 180.0 / RP_PI;
+                // Screen shift -> camera angle, using the on-screen (zoomed) focal length
+                corr = atan(-t.dx / (f * t.scale)) * 180.0 / RP_PI;
             }
 
             // The shown image persists for the whole refresh interval(s) until the next update;
@@ -331,6 +369,50 @@ int main(void)
     report(&home, 0.9, m, 75);     // turn speed set 10% too low
     report(&home, 1.1, m, 75);     // 10% too high
     report(&home, 1.3, m, 65);     // 30% too high
+    // Auto-calibration end to end: calibrate from the simulated stream, then
+    // play with the calibrated settings and compare against perfect settings.
+    {
+        static RpCalib cal;
+        Scenario* scs[3] = { &home, &busy, &remote };
+        printf("\nAuto-calibration (12 s of looking around, then play with the result):\n");
+        for (int i = 0; i < 3; i++) {
+            Stats perfect[M_COUNT], calibrated[M_COUNT];
+            run(scs[i], 1.0, m, perfect);
+
+            // A fresh config with wrong guesses, as if never tuned
+            RpConfig start;
+            rp_config_defaults(&start);
+            start.yawSpeedDeg = 120.0f; start.curveExp = 1.0f; start.deadzone = 0.0f;
+            g_cal = &cal;
+            g_cfgOverride = &start;
+            Stats ignore[M_COUNT];
+            run(scs[i], 1.0, m, ignore);       // records the calibration session
+            g_cal = NULL;
+            RpCalResult r;
+            rp_cal_fit(&cal, start.hfovDeg, &r);
+            RpConfig tuned = start;
+            rp_cal_apply(&r, &tuned);
+            g_cfgOverride = &tuned;
+            run(scs[i], 1.0, m, calibrated);
+            g_cfgOverride = &start;
+            Stats untuned[M_COUNT];
+            run(scs[i], 1.0, m, untuned);
+            g_cfgOverride = NULL;
+
+            double base = sqrt(perfect[M_NONE].sumSq / perfect[M_NONE].n);
+            double pPerfect = 100.0 * (1.0 - sqrt(perfect[M_PTS_FAST].sumSq / perfect[M_PTS_FAST].n) / base);
+            double pCal = 100.0 * (1.0 - sqrt(calibrated[M_PTS_FAST].sumSq / calibrated[M_PTS_FAST].n) / base);
+            double pUntuned = 100.0 * (1.0 - sqrt(untuned[M_PTS_FAST].sumSq / untuned[M_PTS_FAST].n) / base);
+            printf("  %-18s %s\n", scs[i]->name, r.message);
+            printf("  %-18s untuned %3.0f%%  ->  auto-calibrated %3.0f%%   (perfect settings %3.0f%%)\n",
+                   "", pUntuned, pCal, pPerfect);
+            if (!r.ok || pCal < pPerfect - 3.0) {
+                printf("  FAIL: auto-calibration should be within 3 points of perfect\n");
+                g_simFailures++;
+            }
+        }
+    }
+
     printf("\n%s\n", g_simFailures ? "SIMULATION REGRESSION" : "simulation OK");
     return g_simFailures ? 1 : 0;
 }

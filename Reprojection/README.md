@@ -81,11 +81,18 @@ or the PC client later.
   camera angle you see against the angle you'd see playing on the PC. It also
   runs a full auto-calibration from the simulated video and checks that the
   result performs as well as perfect settings.
-- `Reprojection/tests/test_calib.c`: auto-calibration tests (86 checks). Motion
-  measurement is checked on rendered test images with HUD overlays, diagonal
-  textures and 8/10-bit frames (accurate to ~0.15 px on a 640 px frame). The fit
-  is checked to recover hidden turn speeds, curve, deadzone, inverted Y and
-  latency. It's also checked to reject noise and too little motion.
+- `Reprojection/tests/test_calib.c`: auto-calibration tests (160 checks).
+  - **Motion measurement** on test images with HUD bars and boxes, diagonal
+    textures and 8/10-bit frames: accurate to about 0.1 px.
+  - **FOV detection** on rendered 3D camera views from 60° to 125°, with a HUD,
+    crosshair and a large static character on screen: within about 3°.
+  - **HUD detection** finds the minimap, ammo and objective text, ignores the
+    crosshair and character, and never allows a zoom that would cut them off.
+  - **The fit** recovers hidden turn speeds, curve, deadzone, inverted Y and
+    latency, and rejects noise and too little motion.
+  - **End-to-end on rendered 3D games** (80° and 105° FOV, HUD and character):
+    pixels in, settings out. On-screen turn speed comes out at 97–99% of the
+    truth, FOV within 3°, latency within 1 ms, and all 3 HUD elements are found.
 
 All of these run on every push, and CI fails if anything regresses.
 
@@ -172,7 +179,7 @@ Settings are saved **per game**, using the app name Apollo reports.
 |---|---|---|
 | Reprojection | ON | Master switch |
 | Turn speed X / Y | 180 / 120 deg/s | How fast the game camera turns at full stick |
-| Game FOV | 90° | The game's horizontal field of view |
+| Game FOV | 90° | The game's horizontal field of view (auto-calibrate detects it) |
 | Deadzone | 0.10 | Game's stick deadzone |
 | Response curve | 1.5 | 1 = linear, 2 = quadratic, etc. |
 | Invert Y | OFF | Match the game's setting |
@@ -185,21 +192,35 @@ Settings are saved **per game**, using the app name Apollo reports.
 
 ## Calibrating a game
 
-### Automatic (recommended, about 15 seconds)
+### Automatic (recommended, about 15 seconds, sets everything)
 
-1. Set **Game FOV** to the game's horizontal FOV (see the conversion in step 2 below).
-2. Stand somewhere with lots of detail (not a blank wall or the sky).
-3. Open the menu (L3+R3), select **Auto-calibrate** and press **A**.
-4. For 12 seconds, **only turn the camera** with the right stick. Go left and right
+1. Stand somewhere with lots of detail (not a blank wall or the sky).
+2. Open the menu (L3+R3), select **Auto-calibrate** and press **A**.
+3. For 12 seconds, **only turn the camera** with the right stick. Go left and right
    and up and down, slow and fast, with some stops. Don't walk or strafe.
-5. The result appears on screen and is saved for this game. Repeat it if the message
-   says the fit was too weak.
+4. A summary appears on screen and everything is saved for this game. Repeat if
+   it says the fit was too weak.
 
-How it works: during those 12 seconds the phone also runs a second hardware
-decoder on the stream and measures how far the picture actually moves between
-frames. It then finds the turn speed, curve, deadzone, Y inversion and latency
-offset that best explain that motion from your stick input. Only Game FOV is
-needed up front, because turn speed and FOV trade off against each other.
+From those 12 seconds it works out **everything**, with nothing to type in:
+
+| | How |
+|---|---|
+| **Game FOV** | When the camera turns, the screen edges move faster than the center. How much faster reveals the FOV. |
+| **Turn speeds, curve, deadzone, inverted Y** | Fitted so your stick input explains the measured picture motion. |
+| **Latency** | The delay between your stick and the picture moving. |
+| **Your HUD** | Detail that stays put while the world moves is HUD. Large static areas (your own character or weapon) and the crosshair are ignored. |
+| **Zoom limit** | Auto zoom is capped so no HUD element gets cut off. If the HUD touches the screen edge, zoom is turned off. |
+| **Your device** | Black bars beside the video (a stream narrower than your iPhone screen) are used for shifting, with no zoom needed. |
+| **Best mode** | If your HUD doesn't leave enough room, it tells you the game FOV to set, e.g. *"set the game's FOV to 101 and calibrate again"*. When you do, **wide FOV switches on by itself**, cropping back to your usual view so nothing is cut off. Set the game back and it switches off again. |
+| **Sharpness tip** | If the crop would soften the picture, it suggests a stream resolution. |
+
+What it can't do is change settings inside the game. When something needs
+changing there (the FOV), it tells you the exact number.
+
+How it works: during those 12 seconds the phone runs a second hardware decoder
+on the stream and measures, from the pixels, how the picture moves. Anything
+that doesn't move with the camera (HUD, crosshair, your character) is detected
+and left out, so it doesn't distort the measurement.
 
 ### Manual (about 5 minutes)
 

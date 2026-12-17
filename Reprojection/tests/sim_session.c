@@ -1,4 +1,5 @@
-// 5-minute play-session simulator for the reprojection core.
+// Play-session simulator for the reprojection core (5 minutes by default,
+// 10 minutes with -DS_SECONDS=600).
 //
 // One continuous session, like real use:
 //   0-5 s     stream starts, default (untuned) settings
@@ -6,6 +7,10 @@
 //   17-90 s   calm exploring on good home Wi-Fi
 //   90-180 s  mixed play while Wi-Fi gets busy (more jitter, spikes)
 //   180-300 s intense fighting (fast flicks) back on good Wi-Fi
+// 10-minute sessions continue:
+//   300-390 s calm exploring on busy Wi-Fi
+//   390-480 s mixed play on bad Wi-Fi (a couple of rooms from the router)
+//   480-600 s intense fighting back on good Wi-Fi
 // The PC's and phone's clocks drift apart (40 ppm) the whole time.
 //
 // Camera error = angle on screen vs the angle with an instant response to the
@@ -22,7 +27,9 @@
 
 #include <stdlib.h>
 
+#ifndef S_SECONDS
 #define S_SECONDS 300
+#endif
 #define S_MS (S_SECONDS * 1000)
 #define S_CTRL_US 4000
 #define S_GAME_LAG_MS 8.0
@@ -51,7 +58,22 @@ static Net net_at(double tMs)
 {
     Net good = { 3.0, 1.0, 0.02, 25.0 };
     Net busy = { 6.0, 3.0, 0.06, 40.0 };
-    return (tMs >= 90000 && tMs < 180000) ? busy : good;
+    Net bad  = { 10.0, 5.0, 0.10, 60.0 };
+    if (tMs >= 90000 && tMs < 180000) return busy;
+    if (tMs >= 300000 && tMs < 390000) return busy;
+    if (tMs >= 390000 && tMs < 480000) return bad;
+    return good;
+}
+
+// 0 = calm, 1 = mixed, 2 = intense (calibration handled separately)
+static int style_at(double tS)
+{
+    if (tS < 90) return 0;
+    if (tS < 180) return 1;
+    if (tS < 300) return 2;
+    if (tS < 390) return 0;
+    if (tS < 480) return 1;
+    return 2;
 }
 
 static const char* phase_name(double tS)
@@ -60,6 +82,9 @@ static const char* phase_name(double tS)
     if (tS < 17) return "auto-calibrating";
     if (tS < 90) return "calm, good Wi-Fi";
     if (tS < 180) return "mixed, busy Wi-Fi";
+    if (tS < 300) return "intense, good Wi-Fi";
+    if (tS < 390) return "calm, busy Wi-Fi";
+    if (tS < 480) return "mixed, BAD Wi-Fi";
     return "intense, good Wi-Fi";
 }
 
@@ -92,7 +117,7 @@ static void gen_stick(void)
             else fill(&t, 200 + (int)(urand() * 500), sgn * (float)(0.2 + 0.8 * urand()),
                       (float)((urand() - 0.5) * 1.4), 40);
         }
-        else if (ts < 90) {
+        else if (style_at(ts) == 0) {
             // Calm exploring: slow looks, tracking, rests
             if (r < 0.45) fill(&t, 300 + (int)(urand() * 1200), 0, 0, 0);
             else if (r < 0.80) fill(&t, 500 + (int)(urand() * 1500), sgn * (float)(0.2 + 0.4 * urand()), vy * 0.5f, 120);
@@ -105,7 +130,7 @@ static void gen_stick(void)
                 }
             }
         }
-        else if (ts < 180) {
+        else if (style_at(ts) == 1) {
             // Mixed
             if (r < 0.30) fill(&t, 200 + (int)(urand() * 800), 0, 0, 0);
             else if (r < 0.60) fill(&t, 60 + (int)(urand() * 240), sgn * (float)(0.7 + 0.3 * urand()), vy, 0);
@@ -388,7 +413,7 @@ int main(void)
     double bestRms = sqrt(best.totalSq / best.totalN), bestPct = avgAuto;
 
     int failures = 0;
-    printf("5-minute session (game truth: X 220 deg/s, Y 140, curve 1.75, deadzone 0.12)\n");
+    printf("%d-minute session (game truth: X 220 deg/s, Y 140, curve 1.75, deadzone 0.12)\n", S_SECONDS / 60);
     printf("Auto-calibration at 5-17 s: %s\n\n", autoz.cal.message);
     if (!autoz.calOk || fabs(autoz.cal.yawSpeedDeg - 220) > 11 || fabs(autoz.cal.pitchSpeedDeg - 140) > 11) {
         printf("FAIL: calibration off\n");
@@ -426,10 +451,21 @@ int main(void)
     if (ra > bestRms) { printf("FAIL: auto zoom worse than a fixed setting with the same average zoom\n"); failures++; }
     // Lag hiding must not decay over the session (clock drift, buffers, etc.):
     // compare first and last good-Wi-Fi windows after calibration relative to "none"
+    // (first: 30-60 s, calm good Wi-Fi; last: final window, intense good Wi-Fi,
+    // compared with the same kind of window from the first 5 minutes)
     {
+        const int nw = S_SECONDS / S_WINDOW_S;
         double first = sqrt(autoz.sumSq[1] / autoz.n[1]) / sqrt(none.sumSq[1] / none.n[1]);
-        double last = sqrt(autoz.sumSq[9] / autoz.n[9]) / sqrt(none.sumSq[9] / none.n[9]);
+        double last = sqrt(autoz.sumSq[nw - 1] / autoz.n[nw - 1]) / sqrt(none.sumSq[nw - 1] / none.n[nw - 1]);
+        double intense5 = sqrt(autoz.sumSq[9] / autoz.n[9]) / sqrt(none.sumSq[9] / none.n[9]);
         if (last > first * 1.5 + 0.05) { printf("FAIL: lag hiding degraded over the session\n"); failures++; }
+        if (nw > 10 && last > intense5 * 1.25 + 0.02) {
+            printf("FAIL: intense play at the end is worse than intense play at 5 min\n");
+            failures++;
+        }
+        // Internal buffers must not have filled up in ways that matter
+        printf("Unexplained error after %d min vs at 5 min (intense, good Wi-Fi): %.1f%% vs %.1f%% of the lag left\n",
+               S_SECONDS / 60, 100 * last, 100 * intense5);
     }
     printf("\n%s\n", failures ? "SESSION FAILED" : "session OK");
     return failures ? 1 : 0;

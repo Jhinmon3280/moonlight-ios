@@ -299,11 +299,63 @@ typedef struct {
 
 #define RP_CAL_OFFSET_MIN_MS (-30)
 #define RP_CAL_OFFSET_MAX_MS 120
-#define RP_CAL_OFFSET_STEP_MS 2
+#define RP_CAL_OFFSET_STEP_MS 1
 #define RP_CAL_PRE_MS 400      // stick timeline starts this long before calibration
 
+// Least-squares gains and residuals for one latency offset, given prefix sums
+// of the curved stick on the 1 ms grid. Returns frames used (x axis).
+static inline int rp_cal_score(const RpCalib* c, const double* px, const double* py, int N,
+                               int64_t gridStartUs, int off,
+                               double* kx, double* ky, double* ex, double* ey)
+{
+    double spx = 0, spxx = 0, spy = 0, spyy = 0;
+    int used = 0;
+    for (int i = 0; i < c->nFrames; i++) {
+        const RpCalFrame* f = &c->frames[i];
+        long i0 = (long)(((int64_t)f->t0Us - (int64_t)off * 1000 - gridStartUs) / 1000);
+        long i1 = (long)(((int64_t)f->t1Us - (int64_t)off * 1000 - gridStartUs) / 1000);
+        if (i0 < 0 || i1 > N || i1 <= i0) continue;
+        double ix = px[i1] - px[i0], iy = py[i1] - py[i0];
+        if (f->confX >= RP_CAL_MIN_CONF) { spx += ix * f->dx; spxx += ix * ix; used++; }
+        if (f->confY >= RP_CAL_MIN_CONF) { spy += iy * f->dy; spyy += iy * iy; }
+    }
+    *kx = spxx > 1e-9 ? spx / spxx : 0.0;
+    *ky = spyy > 1e-9 ? spy / spyy : 0.0;
+    double sx = 0, sy = 0;
+    for (int i = 0; i < c->nFrames; i++) {
+        const RpCalFrame* f = &c->frames[i];
+        long i0 = (long)(((int64_t)f->t0Us - (int64_t)off * 1000 - gridStartUs) / 1000);
+        long i1 = (long)(((int64_t)f->t1Us - (int64_t)off * 1000 - gridStartUs) / 1000);
+        if (i0 < 0 || i1 > N || i1 <= i0) continue;
+        double ix = px[i1] - px[i0], iy = py[i1] - py[i0];
+        if (f->confX >= RP_CAL_MIN_CONF) { double e = f->dx - *kx * ix; sx += e * e; }
+        if (f->confY >= RP_CAL_MIN_CONF) { double e = f->dy - *ky * iy; sy += e * e; }
+    }
+    *ex = sx;
+    *ey = sy;
+    return (spxx > 1e-9) ? used : 0;
+}
+
+static inline void rp_cal_prefix(float dz, float ex, const float* gx, const float* gy, int N,
+                                 double* px, double* py)
+{
+    RpConfig cc;
+    rp_config_defaults(&cc);
+    cc.deadzone = dz;
+    cc.curveExp = ex;
+    px[0] = 0; py[0] = 0;
+    for (int i = 0; i < N; i++) {
+        float ox, oy;
+        rp_apply_curve(&cc, gx[i], gy[i], &ox, &oy);
+        px[i + 1] = px[i] + ox * 0.001;
+        py[i + 1] = py[i] + oy * 0.001;
+    }
+}
+
 // Fits on a 1 ms grid using prefix sums of the response curve, so trying
-// hundreds of parameter combinations stays cheap.
+// hundreds of parameter combinations stays cheap. The latency offset is then
+// refined below 1 ms by fitting a parabola through the best score and its
+// neighbours.
 static inline void rp_cal_fit(const RpCalib* c, float hfovDeg, RpCalResult* r)
 {
     memset(r, 0, sizeof(*r));
@@ -372,63 +424,50 @@ static inline void rp_cal_fit(const RpCalib* c, float hfovDeg, RpCalResult* r)
 
     for (int di = 0; di <= 6; di++) {
         for (int ei = 0; ei <= 8; ei++) {
-            RpConfig cc;
-            rp_config_defaults(&cc);
-            cc.deadzone = 0.05f * di;
-            cc.curveExp = 1.0f + 0.25f * ei;
-            // Prefix sums of the curved stick (full-stick-seconds)
-            px[0] = 0; py[0] = 0;
-            for (int i = 0; i < N; i++) {
-                float ox, oy;
-                rp_apply_curve(&cc, gx[i], gy[i], &ox, &oy);
-                px[i + 1] = px[i] + ox * 0.001;
-                py[i + 1] = py[i] + oy * 0.001;
-            }
+            float dz = 0.05f * di, cexp = 1.0f + 0.25f * ei;
+            rp_cal_prefix(dz, cexp, gx, gy, N, px, py);
             for (int off = RP_CAL_OFFSET_MIN_MS; off <= RP_CAL_OFFSET_MAX_MS; off += RP_CAL_OFFSET_STEP_MS) {
-                double spx = 0, spxx = 0, spy = 0, spyy = 0;
-                int used = 0;
-                // Pass 1: least-squares gains
-                for (int i = 0; i < c->nFrames; i++) {
-                    const RpCalFrame* f = &c->frames[i];
-                    long i0 = (long)(((int64_t)f->t0Us - (int64_t)off * 1000 - gridStartUs) / 1000);
-                    long i1 = (long)(((int64_t)f->t1Us - (int64_t)off * 1000 - gridStartUs) / 1000);
-                    if (i0 < 0 || i1 > N || i1 <= i0) continue;
-                    double ix = px[i1] - px[i0], iy = py[i1] - py[i0];
-                    if (f->confX >= RP_CAL_MIN_CONF) { spx += ix * f->dx; spxx += ix * ix; used++; }
-                    if (f->confY >= RP_CAL_MIN_CONF) { spy += iy * f->dy; spyy += iy * iy; }
-                }
-                if (used < 60 || spxx < 1e-9) continue;
-                double kx = spx / spxx;
-                double ky = spyy > 1e-9 ? spy / spyy : 0.0;
-                // Pass 2: residuals
-                double ex = 0, ey = 0;
-                for (int i = 0; i < c->nFrames; i++) {
-                    const RpCalFrame* f = &c->frames[i];
-                    long i0 = (long)(((int64_t)f->t0Us - (int64_t)off * 1000 - gridStartUs) / 1000);
-                    long i1 = (long)(((int64_t)f->t1Us - (int64_t)off * 1000 - gridStartUs) / 1000);
-                    if (i0 < 0 || i1 > N || i1 <= i0) continue;
-                    double ix = px[i1] - px[i0], iy = py[i1] - py[i0];
-                    if (f->confX >= RP_CAL_MIN_CONF) { double e = f->dx - kx * ix; ex += e * e; }
-                    if (f->confY >= RP_CAL_MIN_CONF) { double e = f->dy - ky * iy; ey += e * e; }
-                }
-                double r2x = 1.0 - ex / sumDx2;
-                double r2y = sumDy2 > 1e-9 ? 1.0 - ey / sumDy2 : 0.0;
+                double kx, ky, ex, ey;
+                int used = rp_cal_score(c, px, py, N, gridStartUs, off, &kx, &ky, &ex, &ey);
+                if (used < 60) continue;
                 double score = ex + ey;
                 if (score < bestScore) {
                     bestScore = score;
-                    best.deadzone = cc.deadzone;
-                    best.curveExp = cc.curveExp;
+                    best.deadzone = dz;
+                    best.curveExp = cexp;
                     best.latencyOffsetMs = (float)off;
                     // Camera right -> picture moves left: dx = -yawSpeed * degToWidth * stickSeconds
                     best.yawSpeedDeg = (float)(fabs(kx) / degToWidth);
                     // Camera up (non-inverted stick up) -> picture moves down (+dy)
                     best.pitchSpeedDeg = (float)(fabs(ky) / degToWidth);
                     best.invertY = ky < 0.0;
-                    best.r2x = (float)r2x;
-                    best.r2y = (float)r2y;
+                    best.r2x = (float)(1.0 - ex / sumDx2);
+                    best.r2y = (float)(sumDy2 > 1e-9 ? 1.0 - ey / sumDy2 : 0.0);
                     best.framesUsed = used;
                     best.ok = kx < 0.0;   // positive would mean horizontal is backwards
                 }
+            }
+        }
+    }
+
+    // Sub-millisecond latency offset: parabola through the scores at off-1, off, off+1
+    if (bestScore < 1e299) {
+        int off = (int)best.latencyOffsetMs;
+        if (off > RP_CAL_OFFSET_MIN_MS && off < RP_CAL_OFFSET_MAX_MS) {
+            rp_cal_prefix(best.deadzone, best.curveExp, gx, gy, N, px, py);
+            double s3[3];
+            int ok = 1;
+            for (int k = -1; k <= 1; k++) {
+                double kx, ky, ex, ey;
+                if (rp_cal_score(c, px, py, N, gridStartUs, off + k, &kx, &ky, &ex, &ey) < 60) ok = 0;
+                s3[k + 1] = ex + ey;
+            }
+            double den = s3[0] - 2.0 * s3[1] + s3[2];
+            if (ok && den > 1e-15) {
+                double frac = 0.5 * (s3[0] - s3[2]) / den;
+                if (frac > 0.5) frac = 0.5;
+                if (frac < -0.5) frac = -0.5;
+                best.latencyOffsetMs = (float)(off + frac);
             }
         }
     }

@@ -43,6 +43,11 @@ jobs:
           gcc -std=gnu99 -O2 -Wall -Wextra -Werror -o rp_session Reprojection/tests/sim_session.c -lm
           ./rp_session
 
+      - name: 10-minute play session (adds busy and bad Wi-Fi stretches)
+        run: |
+          gcc -std=gnu99 -O2 -Wall -Wextra -Werror -DS_SECONDS=600 -o rp_session10 Reprojection/tests/sim_session.c -lm
+          ./rp_session10
+
   ipa:
     name: Build unsigned IPA
     needs: core-tests

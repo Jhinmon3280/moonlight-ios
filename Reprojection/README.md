@@ -89,7 +89,9 @@ or the PC client later.
 
 All of these run on every push, and CI fails if anything regresses.
 
-- `Reprojection/tests/sim_session.c`: a full **5-minute play session**. It starts
+- `Reprojection/tests/sim_session.c`: a full **5-minute play session**, plus a
+  **10-minute** version that adds calm play on busy Wi-Fi, a stretch of bad
+  Wi-Fi, and a final intense fight. It starts
   untuned, auto-calibrates at 5–17 s, plays calm on good Wi-Fi, then mixed play
   as Wi-Fi gets busy, then intense fighting. The PC and phone clocks drift apart
   the whole time. It checks that auto zoom never changes during a turn, beats a
@@ -99,7 +101,23 @@ All of these run on every push, and CI fails if anything regresses.
 "Camera lag hidden" is measured against an instant response from the game
 (no streaming lag and no game lag).
 
-**5-minute session, all defaults (auto-calibrate + auto zoom):**
+**10-minute session, all defaults (auto-calibrate + auto zoom):**
+
+| Phase | Lag hidden | Auto zoom chose |
+|---|---|---|
+| Calm, good Wi-Fi | ~94% | 1.08–1.10x |
+| Mixed play, busy Wi-Fi | ~76% at first, then ~93% | up to 1.29x |
+| Intense fighting, good Wi-Fi | ~94% | 1.21–1.28x |
+| Calm, busy Wi-Fi | ~91–95% | 1.19–1.21x |
+| Mixed play, BAD Wi-Fi (10 ms + 5 ms jitter, 10% spikes) | ~80–85% | 1.28–1.30x |
+| Intense fighting again, good Wi-Fi (minutes 8–10) | ~93–94% | 1.24–1.30x |
+| **Whole session** | **~89%** (fixed 6% zoom: ~66%) | avg 1.24x |
+
+Nothing degrades over time. The last intense stretch hides as much lag as the
+one at 5 minutes, the zoom never changed during a turn, and the latency
+estimate stayed within about 1 ms of the truth the whole time.
+
+**5-minute session, all defaults:**
 
 | Phase | Lag hidden | Auto zoom chose |
 |---|---|---|

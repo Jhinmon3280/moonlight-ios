@@ -105,12 +105,12 @@ All of these run on every push, and CI fails if anything regresses.
 
 | Phase | Lag hidden | Auto zoom chose |
 |---|---|---|
-| Calm, good Wi-Fi | ~94% | 1.08–1.10x |
-| Mixed play, busy Wi-Fi | ~76% at first, then ~93% | up to 1.29x |
-| Intense fighting, good Wi-Fi | ~94% | 1.21–1.28x |
-| Calm, busy Wi-Fi | ~91–95% | 1.19–1.21x |
+| Calm, good Wi-Fi | ~94–95% | 1.08–1.10x |
+| Mixed play, busy Wi-Fi | ~77% at first, then ~93–94% | up to 1.29x |
+| Intense fighting, good Wi-Fi | ~95–96% | 1.22–1.29x |
+| Calm, busy Wi-Fi | ~92–96% | 1.19–1.22x |
 | Mixed play, BAD Wi-Fi (10 ms + 5 ms jitter, 10% spikes) | ~80–85% | 1.28–1.30x |
-| Intense fighting again, good Wi-Fi (minutes 8–10) | ~93–94% | 1.24–1.30x |
+| Intense fighting again, good Wi-Fi (minutes 8–10) | ~94–96% | 1.25–1.30x |
 | **Whole session** | **~89%** (fixed 6% zoom: ~66%) | avg 1.24x |
 
 Nothing degrades over time. The last intense stretch hides as much lag as the
